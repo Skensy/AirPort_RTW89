@@ -28,6 +28,7 @@ patch -F 0 -p1 < "$patch_dir/tahoe-hotspot-scan.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-hotspot-wire.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-hotspot-5ghz.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-station-rx.patch"
+patch -F 0 -p1 < "$patch_dir/tahoe-wifi-airdrop.patch"
 cp "$patch_dir/../kext/rtw89_scan_ioctl.hpp" Feixiao/src/kext/
 cd "$work"
 touch .prepared

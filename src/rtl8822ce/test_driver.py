@@ -36,6 +36,18 @@ with tempfile.TemporaryDirectory(prefix='rtw88-tests-', dir='/tmp') as temp:
     start = awdl.index('        const bool invalid = !entry.packet || now < entry.queuedUS;')
     end = awdl.index('        bool ready = false;', start)
     (out / 'audited_awdl.inc').write_text(awdl[start:end])
+    station = (feixiao / 'src/kext/RTW88IEEE80211.cpp').read_text()
+    with (out / 'block_ack.inc').open('w') as include:
+        for name in ('rxBaSetup', 'sendAddbaRequest', 'sendAddbaResponse', 'handleBackAction'):
+            method = station.index(f'RTW88IEEE80211::{name}(')
+            start = station.rfind('\n', 0, method) + 1
+            end = station.index('\n}\n', method) + 3
+            include.write(station[start:end])
+    subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsanitize=address,undefined',
+                    '-I', str(out), str(tests / 'test_block_ack.cpp'),
+                    '-o', str(out / 'block-ack')], check=True)
+    subprocess.run([out / 'block-ack'], check=True)
+    print('PASS Block Ack retry budget, dialog matching, teardown, refusal and RX window negotiation')
     makefile = out / 'host.mk'
     makefile.write_text(
         'include Makefile\n'

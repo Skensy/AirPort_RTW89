@@ -1,0 +1,611 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d15 — RTL8822CE coherent PCIe receive buffers</string>
++	<string>AirPort_RTW88 2.0.2d16 — RTL8822CE Wi-Fi aggregation and AWDL scheduling</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d15</string>
++	<string>2.0.2d16</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d15</string>
++	<string>2.0.2d16</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d15-station-rx");
++    setProperty("DriverBuild", "2.0.2d16-wifi-airdrop");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1895,7 +1895,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d15)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d16)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+@@ -3278,11 +3278,9 @@
+                     int8_t peerRSSI = 0;
+                     uint16_t peerChannel = 0;
+                     uint8_t peerSubtype = 0xff;
+-                    if (_awdlManager)
+-                        (void)_awdlManager->peerRadioMetadata(srcMac, &peerRSSI,
+-                                                              &peerChannel, &peerSubtype);
+                     IO80211P2PInterface *p2p = OSDynamicCast(IO80211P2PInterface, awdl);
+-                    if (p2p) {
++                    if (p2p && _awdlManager->needsDataPresence(srcMac, src6, peerRSSI,
++                                                               peerChannel, peerSubtype)) {
+                         ether_addr peer = {};
+                         memcpy(peer.octet, srcMac, sizeof(peer.octet));
+                         (void)p2p->postPeerPresenceIPv6(&peer, (int)peerRSSI,
+@@ -3330,6 +3328,7 @@
+                         setProperty("AWDL_NATIVE_NODE_PRESENCE_ADDR",
+                                     (void *)src6, 16);
+                         if (nodeResult == 0 || nodeResult == EEXIST) {
++                            _awdlManager->recordDataPresence(srcMac, src6);
+                             ++_awdlNativeNodePresencePosts;
+                             setProperty("AWDL_NATIVE_NODE_PRESENCE_OK", kOSBooleanTrue);
+                             setProperty("AWDL_NATIVE_NODE_PRESENCE_POSTS",
+--- a/Feixiao/src/kext/AirportRTW88AWDL.cpp
++++ b/Feixiao/src/kext/AirportRTW88AWDL.cpp
+@@ -835,9 +835,10 @@
+ void AirportRTW88::awdlTimerFired(OSObject *owner, IOTimerEventSource *)
+ {
+     auto *self = OSDynamicCast(AirportRTW88, owner);
+-    if (!self || !self->_awdlManager ||
+-        __atomic_load_n(&self->_shutdown,__ATOMIC_ACQUIRE) ||
+-        __atomic_load_n(&self->_dmaStopped,__ATOMIC_ACQUIRE)) return;
++    if (!self || __atomic_load_n(&self->_shutdown,__ATOMIC_ACQUIRE) ||
++        !self->_awdlManager) return;
++    self->_awdlManager->timerDidFire();
++    if (__atomic_load_n(&self->_dmaStopped,__ATOMIC_ACQUIRE)) return;
+     if (!self->_awdlManager->awdlInterface()) {
+         const bool ready = self->ensureAWDLVirtualInterface();
+         self->setProperty("AWDL_BOOTSTRAP_READY", ready ? kOSBooleanTrue : kOSBooleanFalse);
+@@ -864,7 +865,7 @@
+     uint8_t expired[32 * 6] = {};
+     const uint32_t expiredCount = self->_awdlManager->expirePublishedPeers(expired, 32);
+     auto *p2p = OSDynamicCast(IO80211P2PInterface, self->_awdlManager->awdlInterface());
+-    if (p2p) {
++    if (p2p && expiredCount) {
+         ifnet_t awdlIfnet = nullptr;
+         const char *bsdName = self->_awdlManager->awdlInterface()->getBSDName();
+         const bool haveIfnet = bsdName && *bsdName &&
+@@ -896,10 +897,8 @@
+             }
+         }
+         if (haveIfnet) (void)ifnet_release(awdlIfnet);
+-        if (expiredCount) {
+-            self->setProperty("AWDL_PEER_ABSENCE_POSTS", (uint64_t)self->_awdlPeerAbsencePosts, 32);
+-            self->setProperty("AWDL_NATIVE_NODE_ABSENCE_OK", (uint64_t)nativeAbsenceOK, 32);
+-        }
++        self->setProperty("AWDL_PEER_ABSENCE_POSTS", (uint64_t)self->_awdlPeerAbsencePosts, 32);
++        self->setProperty("AWDL_NATIVE_NODE_ABSENCE_OK", (uint64_t)nativeAbsenceOK, 32);
+     }
+     if (expiredCount)
+         self->setProperty("AWDL_PROTOCOL_PEERS_EXPIRED", (uint64_t)expiredCount, 32);
+--- a/Feixiao/src/kext/RTW88AWDLManager.cpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.cpp
+@@ -75,8 +75,12 @@
+     /* This is the only timer arm allowed before awdl0 exists.  The controller
+      * calls it only after en0 has completed powerOn + super::enable.  Once the
+      * VIF exists, normal arm() requires both the VIF and an unsuspended radio. */
+-    if (_timer && _timerAttached && !_radioSuspended && _syncEnabled)
+-        _timer->setTimeoutMS(25);
++    awdlGated<void>(_workLoop, _owner, [&]() {
++        if (_timer && _timerAttached && !_radioSuspended && _syncEnabled) {
++            if (_awdlInterface) arm(25);
++            else _timer->setTimeoutMS(25);
++        }
++    });
+ }
+ 
+ void RTW88AWDLManager::suspendForPowerTransition()
+@@ -85,8 +89,7 @@
+         _radioSuspended = true;
+         if ((_backend != nullptr))
+             _backend->restoreSTAChannelAfterAWDL();
+-        if (_timer)
+-            _timer->cancelTimeout();
++        cancelTimer();
+         flushData();
+         flushActions();
+         _nextActionUS = _nextPSFUS = 0;
+@@ -130,7 +133,7 @@
+      * STA must be back on its AP channel before the AWDL manager disappears. */
+     if ((_backend != nullptr)) _backend->restoreSTAChannelAfterAWDL();
+     if (_timer) {
+-        _timer->cancelTimeout();
++        cancelTimer();
+         if (_timerAttached && _workLoop) _workLoop->removeEventSource(_timer);
+         _timer->release(); _timer = nullptr; _timerAttached = false;
+     }
+@@ -191,6 +194,8 @@
+ {
+     return awdlGated<void>(_workLoop, _owner, [&]() -> void {
+     if (role == APPLE80211_VIF_AWDL) {
++        if (_awdlInterface != interface)
++            for (auto &peer : _peers) peer.dataPresenceUS = 0;
+         _awdlInterface = interface;
+         const uint64_t now = nowUS();
+         _vifEnabledUS = now;
+@@ -214,7 +219,7 @@
+     if (_awdlInterface == interface) {
+         if ((_backend != nullptr)) _backend->restoreSTAChannelAfterAWDL();
+         _awdlInterface = nullptr;
+-        if (_timer) _timer->cancelTimeout();
++        cancelTimer();
+         flushData();
+         flushActions();
+         _fallbackDeadlineUS = 0;
+@@ -539,8 +544,17 @@
+ 
+ void RTW88AWDLManager::arm(uint32_t milliseconds)
+ {
+-    if (_timer && !_radioSuspended && _syncEnabled && _awdlInterface)
+-        _timer->setTimeoutMS(milliseconds);
++    if (!_timer || _radioSuspended || !_syncEnabled || !_awdlInterface) return;
++    const uint64_t deadline = nowUS() + uint64_t(milliseconds) * 1000;
++    if (_timerDeadlineUS && _timerDeadlineUS <= deadline) return;
++    if (_timer->setTimeoutMS(milliseconds) == kIOReturnSuccess)
++        _timerDeadlineUS = deadline;
++}
++
++void RTW88AWDLManager::cancelTimer()
++{
++    _timerDeadlineUS = 0;
++    if (_timer) _timer->cancelTimeout();
+ }
+ 
+ void RTW88AWDLManager::setSyncEnabled(bool enabled)
+@@ -550,7 +564,7 @@
+     publishStats();
+     if (!enabled) {
+         if ((_backend != nullptr)) _backend->restoreSTAChannelAfterAWDL();
+-        if (_timer) _timer->cancelTimeout();
++        cancelTimer();
+         flushData();
+         flushActions();
+         _awdlHoldUntilUS = 0;
+@@ -868,6 +882,10 @@
+         event->ipv6[11] = 0xff; event->ipv6[12] = 0xfe;
+         event->ipv6[13] = peer->mac[3]; event->ipv6[14] = peer->mac[4];
+         event->ipv6[15] = peer->mac[5];
++        // While data is flowing, publish the actual address observed on air.
++        if (peer->dataPresenceUS && now >= peer->dataPresenceUS &&
++            now - peer->dataPresenceUS <= 3000000)
++            memcpy(event->ipv6, peer->dataIPv6, sizeof(event->ipv6));
+         if (event->publish) {
+             peer->announced = true;
+             peer->lastPresenceUS = now;
+@@ -877,19 +895,32 @@
+     });
+ }
+ 
+-bool RTW88AWDLManager::peerRadioMetadata(const uint8_t *mac, int8_t *rssi,
+-                                             uint16_t *channel, uint8_t *subtype)
+-{
+-    if (!mac) return false;
+-    return awdlGated<bool>(_workLoop, _owner, [&]() -> bool {
++bool RTW88AWDLManager::needsDataPresence(const uint8_t *mac, const uint8_t *ip,
++                                         int8_t &rssi, uint16_t &channel, uint8_t &subtype)
++{
++    return awdlGated<bool>(_workLoop, _owner, [&]() {
+         for (const auto &peer : _peers) {
+             if (!peer.seenUS || memcmp(peer.mac, mac, 6)) continue;
+-            if (rssi) *rssi = peer.lastRSSI;
+-            if (channel) *channel = peer.lastChannel;
+-            if (subtype) *subtype = peer.lastSubtype;
+-            return true;
+-        }
+-        return false;
++            rssi = peer.lastRSSI;
++            channel = peer.lastChannel;
++            subtype = peer.lastSubtype;
++            const uint64_t now = nowUS();
++            return !peer.dataPresenceUS || now < peer.dataPresenceUS ||
++                   now - peer.dataPresenceUS >= 1000000 || memcmp(peer.dataIPv6, ip, 16) != 0;
++        }
++        return true;
++    });
++}
++
++void RTW88AWDLManager::recordDataPresence(const uint8_t *mac, const uint8_t *ip)
++{
++    awdlGated<void>(_workLoop, _owner, [&]() {
++        for (auto &peer : _peers) {
++            if (!peer.seenUS || memcmp(peer.mac, mac, 6)) continue;
++            memcpy(peer.dataIPv6, ip, sizeof(peer.dataIPv6));
++            peer.dataPresenceUS = nowUS();
++            break;
++        }
+     });
+ }
+ 
+@@ -935,6 +966,7 @@
+             peer.announced = false;
+             peer.lastPresenceUS = 0;
+             peer.lastPresenceAttemptUS = 0;
++            peer.dataPresenceUS = 0;
+             peer.valid = false;
+             peer.sawMIF = false;
+             peer.versionValid = false;
+--- a/Feixiao/src/kext/RTW88AWDLManager.hpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.hpp
+@@ -68,11 +68,13 @@
+                        uint16_t channel, uint32_t rxTsfLow = 0, bool rxTsfValid = false,
+                        PeerEvent *event = nullptr);
+     void confirmPeerPresence(const uint8_t *mac, bool accepted);
+-    bool peerRadioMetadata(const uint8_t *mac, int8_t *rssi,
+-                           uint16_t *channel, uint8_t *subtype);
++    bool needsDataPresence(const uint8_t *mac, const uint8_t *ip, int8_t &rssi,
++                           uint16_t &channel, uint8_t &subtype);
++    void recordDataPresence(const uint8_t *mac, const uint8_t *ip);
+     uint32_t expirePublishedPeers(uint8_t *outMacs, uint32_t capacity);
+     bool enqueueActionFrame(mbuf_t m); // consumes the mbuf on every path
+     bool enqueueData(mbuf_t m); // consumes the mbuf on every path
++    void timerDidFire() { _timerDeadlineUS = 0; }
+     bool tick(); // true when the controller should pull more packets
+     bool scheduleReady() const { return _syncEnabled && _awdlInterface && _airTemplate; }
+     void publishStats();
+@@ -153,6 +155,8 @@
+     uint64_t _masterSeenUS = 0;
+     uint32_t _dataRx = 0, _lastDataRxResult = 0;
+     void arm(uint32_t milliseconds);
++    void cancelTimer();
++    uint64_t _timerDeadlineUS = 0;
+     void flushData();
+     void drainData(uint64_t now, const RTW88AWDL::Window &window);
+     static uint64_t nowUS();
+@@ -224,6 +228,8 @@
+         RTW88AWDL::Action timing, election;
+         bool sawMIF = false, versionValid = false, valid = false, announced = false;
+         uint64_t lastPresenceUS = 0, lastPresenceAttemptUS = 0;
++        uint64_t dataPresenceUS = 0;
++        uint8_t dataIPv6[16] = {};
+         int8_t lastRSSI = 0;
+         RTW88AWDL::ChannelSignal signals[RTW88AWDL::rateChannelSlots];
+         uint16_t lastChannel = 0;
+--- a/Feixiao/src/kext/RTW88IEEE80211.cpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.cpp
+@@ -736,7 +736,9 @@
+ 
+ void RTW88IEEE80211::releaseSta()
+ {
+-    _txBaPending = false;
++    _txBaActive = _txBaPending = false;
++    _txBaAttempts = 0;
++    _txBaRetryUS = 0;
+     if (!_sta)
+         return;
+ 
+@@ -746,7 +748,6 @@
+     IOFree(_sta, _staAllocSize ? _staAllocSize : sizeof(struct ieee80211_sta));
+     _sta = nullptr;
+     _staAllocSize = 0;
+-    _txBaActive = false;
+     _dataSeq = 0;
+     rxBaTeardownAll();
+ }
+@@ -1390,6 +1391,13 @@
+              _hotspotNarrowJoins);
+ }
+ 
++static uint64_t rtw88MonotonicUS()
++{
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    return ns / 1000;
++}
++
+ void RTW88IEEE80211::processRxMgmt(struct sk_buff *skb)
+ {
+     struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+@@ -1398,6 +1406,15 @@
+ 
+     switch (stype) {
+     case 0x0080: /* beacon */
++        // Retry only on the associated AP's home channel, after the initial
++        // key/association path has started negotiation. No extra timer.
++        if (_txBaRetryUS && _txBaAttempts < maxTxBaAttempts &&
++            _state == RTW88_STATE_CONNECTED && !_awdlOffChannel &&
++            !memcmp(hdr->addr2, _targetBSS.bssid, 6) &&
++            !memcmp(hdr->addr3, _targetBSS.bssid, 6) &&
++            rtw88MonotonicUS() >= _txBaRetryUS)
++            startTxAggregation();
++        /* fall through */
+     case 0x0050: /* probe response */
+         if (_state == RTW88_STATE_SCANNING)
+             processScanResult(skb);
+@@ -1521,6 +1538,8 @@
+                             skb->len - (uint32_t)sizeof(*h3) : 0;
+             /* BlockAck (ADDBA/DELBA) action frames from our AP only. */
+             if (blen >= 2 && b[0] == WLAN_CATEGORY_BACK &&
++                memcmp(h3->addr1, _macAddr, 6) == 0 &&
++                memcmp(h3->addr2, _targetBSS.bssid, 6) == 0 &&
+                 memcmp(h3->addr3, _targetBSS.bssid, 6) == 0)
+                 handleBackAction(b, blen);
+         }
+@@ -1898,9 +1917,9 @@
+ /*  RX A-MPDU reorder buffer                                            */
+ /* ------------------------------------------------------------------ */
+ 
+-void RTW88IEEE80211::rxBaSetup(uint8_t tid, uint16_t ssn, uint16_t bufsize)
+-{
+-    if (tid >= kRxBaNumTid) return;
++uint16_t RTW88IEEE80211::rxBaSetup(uint8_t tid, uint16_t ssn, uint16_t bufsize)
++{
++    if (tid >= kRxBaNumTid) return 0;
+     if (bufsize == 0 || bufsize > kRxBaMaxBuf) bufsize = kRxBaMaxBuf;
+ 
+     IOLockLock(_rxBaLock);
+@@ -1918,7 +1937,9 @@
+         r->bufSize = bufsize;
+         r->stored  = 0;
+     }
++    const uint16_t accepted = r ? bufsize : 0;
+     IOLockUnlock(_rxBaLock);
++    return accepted;
+ }
+ 
+ void RTW88IEEE80211::rxBaTeardown(uint8_t tid)
+@@ -2080,13 +2101,6 @@
+ /*  TX status                                                           */
+ /* ------------------------------------------------------------------ */
+ 
+-static uint64_t awdlRateTimeUS()
+-{
+-    uint64_t ns = 0;
+-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+-    return ns / 1000;
+-}
+-
+ void RTW88IEEE80211::txStatus(struct sk_buff *skb)
+ {
+     if (!skb || skb->len < 24) return;
+@@ -2116,7 +2130,7 @@
+ 
+     if (_awdlRateLock) {
+         IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
+-        const uint64_t now = awdlRateTimeUS();
++        const uint64_t now = rtw88MonotonicUS();
+         if (!acked || RTW88AWDL::freshRateReport(skb->rtw_tx_awdl_sent_us, now)) {
+             _awdlRateFlow.complete(hdr->addr1, acked, skb->rtw_tx_awdl_mbps,
+                                    skb->rtw_tx_awdl_channel, skb->rtw_tx_awdl_generation, now);
+@@ -3775,6 +3789,19 @@
+ 
+ void RTW88IEEE80211::sendAddbaRequest(uint8_t tid)
+ {
++    const uint64_t now = rtw88MonotonicUS();
++    if (_txBaAttempts >= maxTxBaAttempts || now < _txBaRetryUS)
++        return;
++    if (_awdlOffChannel) {
++        _txBaRetryUS = now + 100000;
++        return;
++    }
++
++    // Bound retransmissions even if local submission fails. A late response
++    // must match the latest dialog before it can enable aggregation.
++    _txBaRetryUS = now + (250000ULL << _txBaAttempts);
++    ++_txBaAttempts;
++    IOLog("rtw88: TX ADDBA request tid=%u attempt=%u\n", tid, _txBaAttempts);
+     uint8_t f[24 + 9] = {};
+     struct ieee80211_hdr_3addr *h = (struct ieee80211_hdr_3addr *)f;
+     h->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION);
+@@ -3808,7 +3835,7 @@
+ }
+ 
+ void RTW88IEEE80211::sendAddbaResponse(uint8_t tid, uint8_t dialog,
+-                                       uint16_t req_param, uint16_t ba_timeout)
++                                       uint16_t req_param, uint16_t ba_timeout, uint16_t window)
+ {
+     uint8_t f[24 + 9] = {};
+     struct ieee80211_hdr_3addr *h = (struct ieee80211_hdr_3addr *)f;
+@@ -3823,12 +3850,13 @@
+     b[0] = WLAN_CATEGORY_BACK;
+     b[1] = WLAN_ACTION_ADDBA_RESP;
+     b[2] = dialog;
+-    b[3] = 0; b[4] = 0;   /* Status Code = 0 (success) */
++    b[3] = window ? 0 : 37;  /* Success or Request Declined. */
++    b[4] = 0;
+     /* Echo the requester's A-MSDU bit; force immediate policy and our TID. */
+     uint16_t param = (uint16_t)((unsigned)(req_param & 0x0001u) |
+                                 (1u << 1) |
+                                 ((unsigned)(tid & 0xf) << 2) |
+-                                ((unsigned)(_baBufSize & 0x3ff) << 6));
++                                ((unsigned)window << 6));
+     b[5] = (uint8_t)(param & 0xff);
+     b[6] = (uint8_t)(param >> 8);
+     b[7] = (uint8_t)(ba_timeout & 0xff);
+@@ -3853,7 +3881,6 @@
+     if (_txBaActive) return;
+     if (!htAllowed()) return;
+     if (!_sta || !_sta->wme || !_sta->deflink.ht_cap.ht_supported) return;
+-    IOLog("rtw88: starting TX A-MPDU — sending ADDBA request (tid=%u)\n", _baTid);
+     sendAddbaRequest(_baTid);
+ }
+ 
+@@ -3872,10 +3899,10 @@
+         uint8_t  tid       = (uint8_t)((req_param >> 2) & 0xf);
+         uint16_t bufsz     = (uint16_t)((req_param >> 6) & 0x3ff);
+         uint16_t ssn       = (uint16_t)(ssc >> 4);
+-        rxBaSetup(tid, ssn, bufsz);
+-        sendAddbaResponse(tid, dialog, req_param, ba_to);
+-        IOLog("rtw88: RX ADDBA request (tid=%u ssn=%u buf=%u) — accepted, "
+-              "downlink A-MPDU on\n", tid, ssn, bufsz);
++        const uint16_t window = (req_param & (1u << 1)) ? rxBaSetup(tid, ssn, bufsz) : 0;
++        sendAddbaResponse(tid, dialog, req_param, ba_to, window);
++        IOLog("rtw88: RX ADDBA tid=%u ssn=%u requested=%u accepted=%u\n",
++              tid, ssn, bufsz, window);
+         break;
+     }
+     case WLAN_ACTION_ADDBA_RESP: {
+@@ -3886,10 +3913,12 @@
+         uint8_t  tid    = (uint8_t)((param >> 2) & 0xf);
+         if (!_txBaPending || b[2] != _baDialog || tid != _baTid) break;
+         _txBaPending = false;
++        _txBaRetryUS = 0;
+         if (status == 0 && (param & (1u << 1))) {
+             _txBaActive = true;
+             IOLog("rtw88: TX ADDBA accepted (tid=%u) — uplink A-MPDU on\n", tid);
+         } else {
++            _txBaAttempts = maxTxBaAttempts; // Respect the refusal until reassociation.
+             IOLog("rtw88: TX ADDBA rejected status=%u tid=%u\n", status, tid);
+         }
+         break;
+@@ -3902,7 +3931,9 @@
+         /* initiator=0: AP is the recipient of the agreement it is tearing down
+          * — our uplink TX BA, so stop aggregating.  initiator=1: AP is the
+          * originator — its downlink BA, so drop our RX reorder buffer. */
+-        if (!initiator && tid == _baTid) {
++        if (!initiator && tid == _baTid && (_txBaActive || _txBaPending)) {
++            _txBaAttempts = 0;
++            _txBaRetryUS = rtw88MonotonicUS() + 5000000ULL;
+             _txBaActive = false;
+             _txBaPending = false;
+         }
+@@ -4091,7 +4122,7 @@
+         bool request = true;
+         if (_awdlRateLock) {
+             IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
+-            const uint64_t now = awdlRateTimeUS();
++            const uint64_t now = rtw88MonotonicUS();
+             request = RTW88AWDL::requestRateReport(_awdlLastReportUS, now);
+             if (request) skb->rtw_tx_awdl_sent_us = now;
+             IOSimpleLockUnlockEnableInterrupt(_awdlRateLock, irq);
+--- a/Feixiao/src/kext/RTW88IEEE80211.hpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.hpp
+@@ -301,7 +301,7 @@
+     void      startTxAggregation();
+     void      sendAddbaRequest(uint8_t tid);
+     void      sendAddbaResponse(uint8_t tid, uint8_t dialog,
+-                                uint16_t req_param, uint16_t ba_timeout);
++                                uint16_t req_param, uint16_t ba_timeout, uint16_t window);
+     void      handleBackAction(const uint8_t *b, uint32_t len);
+ 
+     /* RX A-MPDU reorder + delivery */
+@@ -310,7 +310,7 @@
+     void      deliverEthernet(const uint8_t *da, const uint8_t *sa,
+                               uint16_t ethertype,
+                               const uint8_t *payload, uint32_t paylen);
+-    void      rxBaSetup(uint8_t tid, uint16_t ssn, uint16_t bufsize);
++    uint16_t  rxBaSetup(uint8_t tid, uint16_t ssn, uint16_t bufsize);
+     void      rxBaTeardown(uint8_t tid);
+     void      rxBaTeardownAll();
+     void      rxReorderInput(uint8_t tid, struct sk_buff *skb, uint16_t sn);
+@@ -489,6 +489,9 @@
+     uint8_t  _connChanWidth = 20;  /* negotiated operating width: 20/40/80 MHz */
+     uint8_t  _baDialog   = 0;      /* rolling ADDBA-request dialog token       */
+     bool     _txBaPending = false;
++    static constexpr uint8_t maxTxBaAttempts = 3;
++    uint8_t  _txBaAttempts = 0;
++    uint64_t _txBaRetryUS = 0;
+     uint16_t _baBufSize  = 64;     /* advertised BlockAck buffer/window size   */
+ 
+     /* RX A-MPDU reorder buffer — one per TID with an active downlink BA.
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d15", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d16", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
++++ b/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
+@@ -27,9 +27,9 @@
+ };
+ struct IOTimerEventSource{
+  using Action=void(*)(OSObject*,IOTimerEventSource*);
+- unsigned delay=0;bool cancelled=false;
++ unsigned delay=0,arms=0;bool cancelled=false;
+  static IOTimerEventSource*timerEventSource(OSObject*,Action){return new IOTimerEventSource;}
+- void setTimeoutMS(unsigned d){delay=d;cancelled=false;}
++ IOReturn setTimeoutMS(unsigned d){++arms;delay=d;cancelled=false;return kIOReturnSuccess;}
+  void cancelTimeout(){cancelled=true;}
+  void release(){delete this;}
+ };
+--- a/Feixiao/tests/test_v213_awdl_integrated.py
++++ b/Feixiao/tests/test_v213_awdl_integrated.py
+@@ -19,6 +19,22 @@
+  assert(m.init(&hw,&loop,&owner,[](OSObject*,IOTimerEventSource*){}));m.resumeAfterPowerTransition();
+  uint8_t local[]={2,0,0,0,0,1},one[]={2,0,0,0,0,10},two[]={2,0,0,0,0,11},mc[]={0x33,0x33,0,0,0,0xfb};
+  m.setLocalAddress(local);m.setVirtualInterface(4,&vif);
++ // A continuous RX burst advances a long timeout once. Later requests,
++ // including those arriving after its deadline, cannot postpone dispatch.
++ const uint64_t start=testNow;
++ m.noteDataRX(0);
++ const auto due=m._timerDeadlineUS;
++ assert(due==start+1000);
++ for(unsigned frame=1;frame<=1000;frame++){
++  testNow+=10;
++  m.noteDataRX(0);
++  assert(m._timerDeadlineUS==due);
++ }
++ assert(m._timer->arms==2); // initial VIF timer plus the first RX expedite
++ m.timerDidFire();m.arm(4);assert(m._timerDeadlineUS==testNow+4000);
++ m.suspendForPowerTransition();assert(!m._timerDeadlineUS);
++ m.resumeAfterPowerTransition();assert(m._timerDeadlineUS>testNow);
++
+  Action a;a.awPeriod=16;a.afPeriod=110;a.presence=4;a.commonLength=16;
+  a.sequence.count=16;a.sequence.stride=4;a.sequence.channel[0]=149;a.sequence.channel[10]=149;
+  memcpy(a.master,local,6);memcpy(a.syncAddress,local,6);a.masterMetric=60;
+@@ -36,6 +52,17 @@
+  // PSF creates a candidate but cannot elect it before valid MIF/version.
+  assert(!receive(one,b,0));assert(!m._syncPeerSequenceActive);
+  assert(receive(one,b,3));assert(!memcmp(m._syncPeerMac,one,6));
++ // Data-plane ND6 notices are per peer and per observed IPv6 address.
++ uint8_t ip[16]={0xfe,0x80};ip[15]=1;
++ int8_t rssi=0;uint16_t channel=0;uint8_t subtype=0;
++ auto needs=[&](const uint8_t *mac){return m.needsDataPresence(mac,ip,rssi,channel,subtype);};
++ assert(needs(one)&&needs(one)); // a failed notice is immediately retryable
++ m.recordDataPresence(one,ip);
++ for(unsigned frame=0;frame<1000;frame++) assert(!needs(one));
++ assert(rssi==-40&&channel==149&&subtype==3&&needs(two));
++ ip[15]=2;assert(needs(one));ip[15]=1;
++ testNow+=999999;assert(!needs(one));testNow++;assert(needs(one));
++ testNow-=1000000;
+  Action c=b;memcpy(c.master,two,6);memcpy(c.syncAddress,two,6);c.masterMetric=200;
+  c.awPeriod=32;c.presence=8;c.sequence.stride=8;c.sequence.channel[0]=100;
+  assert(receive(two,c,3));assert(!memcmp(m._syncPeerMac,one,6));
+--- a/Feixiao/tests/test_v22_awdl_manager_runtime.py
++++ b/Feixiao/tests/test_v22_awdl_manager_runtime.py
+@@ -32,7 +32,7 @@
+  using Action=void(*)(OSObject*,IOTimerEventSource*);
+  unsigned delay=0;bool cancelled=false;
+  static IOTimerEventSource*timerEventSource(OSObject*,Action){return new IOTimerEventSource;}
+- void setTimeoutMS(unsigned d){delay=d;cancelled=false;}
++ IOReturn setTimeoutMS(unsigned d){delay=d;cancelled=false;return kIOReturnSuccess;}
+  void cancelTimeout(){cancelled=true;}
+  void release(){delete this;}
+ };
+--- a/Feixiao/tests/test_v48_pairwise_ht.py
++++ b/Feixiao/tests/test_v48_pairwise_ht.py
+@@ -21,8 +21,10 @@
+ struct Hw {Wiphy*wiphy;struct{struct {ieee80211_channel*chan;int width;uint32_t center_freq1;}chandef;}conf;};
+ struct Sta {bool wme=true;struct{struct{bool ht_supported;}ht_cap;}deflink;};
+ struct RTW88IEEE80211 {
+- struct {uint32_t cipher,group_cipher;uint8_t channel;uint8_t ies[512];uint16_t ies_len;} _targetBSS{};
++ struct {uint32_t cipher,group_cipher;uint8_t channel,ssid_len,ssid[32];uint8_t ies[512];uint16_t ies_len;} _targetBSS{};
+  Hw*_hw=nullptr; Sta*_sta=nullptr;unsigned _connChanWidth=0;bool _txBaActive=false;unsigned _baTid=0,requests=0;
++ uint8_t _narrowSSIDLen=0,_narrowSSID[32]={}; bool _hotspotNarrowLogged=false;
++ unsigned _hotspotNarrowJoins=0; bool isApplePersonalHotspot()const{return false;}
+  bool htAllowed()const; void setConnectedChandef(ieee80211_channel*);void startTxAggregation();
+  void sendAddbaRequest(unsigned){++requests;}
+ };

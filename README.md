@@ -25,13 +25,20 @@ USB versions of these cards are not supported.
 
 ### RTL8822CE on macOS Tahoe
 
+Build 2.0.2d16 retries a missed Wi-Fi uplink Block Ack negotiation on beacons
+from the associated AP. It allows three attempts and accepts a matching response
+before enabling aggregation. For downlink it advertises the reorder window
+the driver actually allocated. During sustained AirDrop traffic, the scheduler
+preserves the earliest requested wakeup. Each known peer's successfully registered
+IPv6 mapping is refreshed once per second or immediately on an address change.
+Install the driver and OwlyAirLinkBridge from the same build.
+
 Version 2.0.2d15 receives PCIe frames into 512 reusable coherent DMA buffers.
 For each completed slot it validates the descriptor and copies the received frame into
 an independently owned skb before returning the slot to the radio. This removes one
 11,478-byte bounce-buffer copy per received frame.
 
-Install AirPort_RTW88 and the matching OwlyAirLinkBridge 0.1.0 from this release together.
-[Download the 2.0.2d15 pair](https://github.com/Skensy/AirPort_RTW89/releases/tag/rtl8822ce-2.0.2d15).
+[Download the previous 2.0.2d15 pair](https://github.com/Skensy/AirPort_RTW89/releases/tag/rtl8822ce-2.0.2d15).
 
 On one RTL8822CE running macOS 26.7.3, six 64 MiB downloads from the local router
 per build gave a median of 167.7 Mbit/s on 2.0.2d13 and 281.6 Mbit/s on 2.0.2d15
@@ -98,12 +105,12 @@ On macOS with the Xcode x86_64 toolchain, run `make rtl8822ce` or `make`.
 It prepares the source, runs the radio and bridge regression tests, builds
 both kexts, checks their pinned executable hashes and verifies the bridge
 binding. Use `make rtl8822ce-source` to inspect the patched source in
-`build/rtl8822ce-2.0.2d15/source/AirPort_RTW88`.
+`build/rtl8822ce-2.0.2d16/source/AirPort_RTW88`.
 
-| Build output under `build/rtl8822ce-2.0.2d15/` | SHA-256 of the Mach-O executable |
+| Build output under `build/rtl8822ce-2.0.2d16/` | SHA-256 of the Mach-O executable |
 | --- | --- |
-| `AirPort_RTW88-2.0.2d15.zip` | `d20505cfd27ae79a33d11bd18305f2c7e24f8833cf1bfdebea71d429ceec74c1` |
-| `OwlyAirLinkBridge-rtl8822ce-2.0.2d15.zip` | `38c9e00a1f618bd20735f23455740988db437daaa9028ad6da73261e7e8106e5` |
+| `AirPort_RTW88-2.0.2d16.zip` | `11cf63a61bf8a5ebb3b66619b6b73284692b1eac65c9d39d6af6fa2f46ef084a` |
+| `OwlyAirLinkBridge-rtl8822ce-2.0.2d16.zip` | `33a364081c05d6915f5332eaed47ed6487951cc547495c527245b6fb3d20b958` |
 
 The working OpenCore configuration loads the bridge after Lilu and the driver
 after IO80211FamilyLegacy. The corresponding EFI directory names are
