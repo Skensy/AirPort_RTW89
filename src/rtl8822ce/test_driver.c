@@ -1,6 +1,6 @@
 /* User-space regression checks. Hardware and kernel callbacks are replaced below. */
 #include "main.h"
-#include "pci.h"
+#include "rtw88_pci_ring.h"
 #include "rx.h"
 #include "sec.h"
 #include "fw.h"
@@ -58,7 +58,119 @@ static void rtw_tx_report_tx_status(struct rtw_dev *dev, struct sk_buff *skb, bo
 #define mod_timer(timer, expires) ((void)0)
 #include "audited_functions.inc"
 
+/* Exercise the real PCI poll loop against completed descriptors. */
+#define TEST_RX_SLOTS 4
+static u8 dma_storage[TEST_RX_SLOTS + 1][RTK_PCI_RX_BUF_SIZE] __attribute__((aligned(8)));
+static unsigned dma_calls, dma_fail_at, dma_live, dma_errors;
+static void *test_dma_alloc(size_t size, dma_addr_t *dma)
+{
+    unsigned id = ++dma_calls;
+    if (id == dma_fail_at || id > ARRAY_SIZE(dma_storage) || size > RTK_PCI_RX_BUF_SIZE)
+        return NULL;
+    *dma = id * 0x4000;
+    dma_live |= BIT(id);
+    return dma_storage[id - 1];
+}
+static void test_dma_free(size_t size, void *cpu, dma_addr_t dma)
+{
+    unsigned id = dma / 0x4000;
+    if (!id || id > ARRAY_SIZE(dma_storage) || !(dma_live & BIT(id)) ||
+        cpu != dma_storage[id - 1] ||
+        size != (id == 1 ? TEST_RX_SLOTS * sizeof(struct rtw_pci_rx_buffer_desc) : RTK_PCI_RX_BUF_SIZE)) {
+        dma_errors++;
+        return;
+    }
+    dma_live &= ~BIT(id);
+}
+static struct sk_buff rx_packet;
+static u8 rx_bytes[RTK_PCI_RX_BUF_SIZE];
+static u32 rx_alloc_len, rx_available, rx_doorbell, data_deliveries, c2h_deliveries;
+static bool rx_alloc_fails;
+static struct sk_buff *test_rx_alloc(u32 size)
+{
+    rx_alloc_len = size;
+    if (rx_alloc_fails || size > sizeof(rx_bytes)) return NULL;
+    rx_packet = (struct sk_buff){.data = rx_bytes, .tail = rx_bytes, .end = rx_bytes + size};
+    return &rx_packet;
+}
+static void test_decode(const struct rtw_rx_desc *d, struct rtw_rx_pkt_stat *s,
+                        struct ieee80211_rx_status *status)
+{
+    *s = (struct rtw_rx_pkt_stat){.pkt_len = le32_get_bits(d->w0, RTW_RX_DESC_W0_PKT_LEN),
+                                  .is_c2h = !!(d->w2 & RTW_RX_DESC_W2_C2H)};
+    memset(status, 0, sizeof(*status));
+}
+#define dma_alloc_coherent(dev, size, handle, flags) test_dma_alloc(size, handle)
+#define dma_free_coherent(dev, size, cpu, handle) test_dma_free(size, cpu, handle)
+#define rtw_pci_get_hw_rx_ring_nr(d, p) (rx_available)
+#define rtw_pci_dma_check(d, ring, idx) ((void)0)
+#define rtw_rx_query_rx_desc(d, data, s, status) test_decode((const struct rtw_rx_desc *)(data), s, status)
+#define dev_alloc_skb(size) test_rx_alloc(size)
+#undef WARN_ONCE
+#define WARN_ONCE(condition, ...) (condition)
+#define rtw_fw_c2h_cmd_rx_irqsafe(d, offset, skb) (++c2h_deliveries)
+#define rtw_update_rx_freq_for_invalid(...) ((void)0)
+#define rtw_rx_stats(...) ((void)0)
+#define ieee80211_rx_napi(...) (++data_deliveries)
+#define rtw_write16(d, reg, val) (rx_doorbell = (val))
+#include "rx_ring.inc"
+
+#undef rtw_fw_c2h_cmd_rx_irqsafe
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
+static int check_rx_ring(void)
+{
+    static struct rtw_pci pci;
+    static const struct rtw_chip_info chip = {.rx_pkt_desc_sz = sizeof(struct rtw_rx_desc)};
+    struct rtw_pci_rx_ring *ring = &pci.rx_rings[RTW_RX_QUEUE_MPDU];
+    const u8 stride = sizeof(struct rtw_pci_rx_buffer_desc);
+    device.chip = &chip;
+    for (unsigned fail = 1; fail <= TEST_RX_SLOTS + 1; fail++) {
+        dma_calls = 0;
+        dma_fail_at = fail;
+        CHECK(rtw_pci_init_rx_ring(&device, ring, stride, TEST_RX_SLOTS) == -ENOMEM);
+        CHECK(!dma_live && !dma_errors && !ring->r.head);
+    }
+    dma_calls = dma_fail_at = 0;
+    CHECK(!rtw_pci_init_rx_ring(&device, ring, stride, TEST_RX_SLOTS));
+    struct rtw_pci_rx_buffer_desc *bd = (struct rtw_pci_rx_buffer_desc *)ring->r.head;
+    for (unsigned i = 0; i < TEST_RX_SLOTS; i++) {
+        CHECK(bd[i].dma == ring->buf[i].dma && bd[i].buf_size == RTK_PCI_RX_BUF_SIZE);
+        bd[i].total_pkt_size = 123;
+    }
+
+    /* Data frame crossing the ring boundary. Reused slot memory must not
+     * alias the independently owned skb submitted to the network stack. */
+    ring->r.rp = ring->r.wp = TEST_RX_SLOTS - 1;
+    struct rtw_rx_desc *desc = (struct rtw_rx_desc *)ring->buf[ring->r.rp].data;
+    desc->w0 = 1500;
+    u8 *frame = (u8 *)(desc + 1);
+    frame[0] = 0x08;
+    frame[1499] = 0x42;
+    rx_available = 1;
+    CHECK(rtw_pci_rx_napi(&device, &pci, 0, 1) == 1);
+    frame[1499] = 0;
+    CHECK(rx_alloc_len == sizeof(*desc) + 1500 && rx_packet.len == 1500);
+    CHECK(rx_packet.data[1499] == 0x42 && rx_doorbell == 0 && !bd[3].total_pkt_size);
+    CHECK(data_deliveries == 1 && !c2h_deliveries);
+
+    desc = (struct rtw_rx_desc *)ring->buf[0].data;
+    desc->w0 = sizeof(struct rtw_c2h_cmd);
+    desc->w2 = RTW_RX_DESC_W2_C2H;
+    CHECK(!rtw_pci_rx_napi(&device, &pci, 0, 1));
+    CHECK(c2h_deliveries == 1 && rx_alloc_len == sizeof(*desc) + sizeof(struct rtw_c2h_cmd));
+    /* Invalid length followed by a valid frame with no destination skb. */
+    ((struct rtw_rx_desc *)ring->buf[1].data)->w0 = RTK_PCI_RX_BUF_SIZE;
+    ((struct rtw_rx_desc *)ring->buf[2].data)->w0 = 24;
+    rx_alloc_fails = true;
+    rx_available = 2;
+    CHECK(!rtw_pci_rx_napi(&device, &pci, 0, 2));
+    CHECK(rx_doorbell == 3 && data_deliveries == 1 && c2h_deliveries == 1);
+    CHECK(!bd[1].total_pkt_size && !bd[2].total_pkt_size);
+    rtw_pci_free_rx_ring(&device, ring);
+    CHECK(!dma_live && !dma_errors && !ring->r.head);
+    return 0;
+}
+
 static int check_rx_range(void)
 {
     struct { struct rtw_rx_desc desc; u8 frame[24]; } sample = {};
@@ -245,7 +357,8 @@ static int check_report_load(void)
 }
 int main(void)
 {
-    int result = check_rx_range();
+    int result = check_rx_ring();
+    if (!result) result = check_rx_range();
     if (!result) result = check_cam();
     if (!result) result = check_scan_result();
     if (!result) result = check_awdl_accounting();

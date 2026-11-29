@@ -25,7 +25,12 @@ USB versions of these cards are not supported.
 
 ### RTL8822CE on macOS Tahoe
 
-Build 2.0.2d13 for the RTL8822CE on Tahoe. A directed scan for an Instant Hotspot drops stale cache records of the same SSID on other channels. The 802.11 header length includes the HT Control field. On 5 GHz an iPhone hotspot joins at 20 MHz, and a wide join that receives no unicast frame within the handshake timeout is retried at 20 MHz. The driver publishes handshake receive counters (`STA_HANDSHAKE_RX`) and PHY CRC counters in its logs.
+The 2.0.2d15 test build receives PCIe frames into 512 reusable coherent DMA buffers.
+For each completed slot it validates the descriptor and copies the received frame into
+an independently owned skb before returning the slot to the radio. This removes one
+11,478-byte bounce-buffer copy per received frame.
+
+The published 2.0.2d13 release introduced the following changes. A directed scan for an Instant Hotspot drops stale cache records of the same SSID on other channels. The 802.11 header length includes the HT Control field. On 5 GHz an iPhone hotspot joins at 20 MHz, and a wide join that receives no unicast frame within the handshake timeout is retried at 20 MHz. The driver publishes handshake receive counters (`STA_HANDSHAKE_RX`) and PHY CRC counters in its logs.
 Install AirPort_RTW88 and its matching OwlyAirLinkBridge 0.1.0 together.
 [Download the 2.0.2d13 pair](https://github.com/Skensy/AirPort_RTW89/releases/tag/rtl8822ce-2.0.2d13).
 
@@ -87,12 +92,12 @@ On macOS with the Xcode x86_64 toolchain, run `make rtl8822ce` or `make`.
 It prepares the source, runs the radio and bridge regression tests, builds
 both kexts, checks their pinned executable hashes and verifies the bridge
 binding. Use `make rtl8822ce-source` to inspect the patched source in
-`build/rtl8822ce-2.0.2d13/source/AirPort_RTW88`.
+`build/rtl8822ce-2.0.2d15/source/AirPort_RTW88`.
 
-| Build output under `build/rtl8822ce-2.0.2d13/` | SHA-256 of the Mach-O executable |
+| Build output under `build/rtl8822ce-2.0.2d15/` | SHA-256 of the Mach-O executable |
 | --- | --- |
-| `AirPort_RTW88-2.0.2d13.zip` | `66a278904c6c49b31d4ed18c0dd47ba769ada37ee21cac8616faef2f1d2e2d87` |
-| `OwlyAirLinkBridge-rtl8822ce-2.0.2d13.zip` | `ad0abc677f2823dcce8d42ad92e77ddcd2e2c87bb02601319484c687c4f6f3df` |
+| `AirPort_RTW88-2.0.2d15.zip` | `d20505cfd27ae79a33d11bd18305f2c7e24f8833cf1bfdebea71d429ceec74c1` |
+| `OwlyAirLinkBridge-rtl8822ce-2.0.2d15.zip` | `38c9e00a1f618bd20735f23455740988db437daaa9028ad6da73261e7e8106e5` |
 
 The working OpenCore configuration loads the bridge after Lilu and the driver
 after IO80211FamilyLegacy. The corresponding EFI directory names are

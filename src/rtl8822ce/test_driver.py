@@ -12,20 +12,26 @@ functions = {
     'tx.c': ['void rtw_tx_report_expire(', 'static void rtw_tx_report_enable(',
              'void rtw_tx_report_purge_timer(', 'void rtw_tx_report_enqueue(',
              'void rtw_tx_report_handle(', 'u32 rtw88_tx_report_pending('],
-    'pci.c': ['static bool rtw_pci_rx_span_valid('],
+    'pci.c': ['static void rtw_pci_free_rx_ring(', 'static void rtw_pci_arm_rx_slot(',
+              'static int rtw_pci_init_rx_ring(', 'static bool rtw_pci_rx_span_valid(',
+              'static u32 rtw_pci_rx_napi('],
     'sec.c': ['int rtw_sec_get_free_cam('],
     'mac80211.c': ['static int rtw_ops_set_key('],
     'fw.c': ['static void rtw_fw_scan_result(', 'void rtw_fw_c2h_cmd_rx_irqsafe('],
 }
 with tempfile.TemporaryDirectory(prefix='rtw88-tests-', dir='/tmp') as temp:
     out = Path(temp)
-    with (out / 'audited_functions.inc').open('w') as include:
-        for filename, signatures in functions.items():
-            source = (linux / filename).read_text()
-            for signature in signatures:
-                start = source.index(signature)
-                end = source.index('\n}\n', start) + 3
-                include.write(source[start:end] + '\n')
+    # The compat Linux pci.h shadows the driver's private ring definitions.
+    (out / 'rtw88_pci_ring.h').symlink_to(linux / 'pci.h')
+    for group, output in ((['pci.c'], 'rx_ring.inc'),
+                          ([name for name in functions if name != 'pci.c'], 'audited_functions.inc')):
+        with (out / output).open('w') as include:
+            for filename in group:
+                source = (linux / filename).read_text()
+                for signature in functions[filename]:
+                    start = source.index(signature)
+                    end = source.index('\n}\n', start) + 3
+                    include.write(source[start:end] + '\n')
     awdl = (feixiao / 'src/kext/RTW88AWDLManager.cpp').read_text()
     start = awdl.index('        const bool invalid = !entry.packet || now < entry.queuedUS;')
     end = awdl.index('        bool ready = false;', start)
@@ -42,4 +48,5 @@ with tempfile.TemporaryDirectory(prefix='rtw88-tests-', dir='/tmp') as temp:
                     f'AUDIT_TEMP={out}', f'AUDIT_TEST={tests / "test_driver.c"}'], check=True)
     subprocess.run([out / 'test'], check=True)
     print('PASS CCX feedback expiry, bounded tags, rollover, PCI/C2H reordering and explicit ACK/no-ACK')
+    print('PASS coherent RX ring rollback, rearm, wrap, data and C2H ownership, invalid frame and allocation failure')
     print('PASS RX DMA range, CAM slot selection/removal, scan notification order, AWDL drop reasons and ownership')

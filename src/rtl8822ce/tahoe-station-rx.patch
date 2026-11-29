@@ -1,0 +1,336 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d13 — RTL8822CE AWDL adaptive unicast rate</string>
++	<string>AirPort_RTW88 2.0.2d15 — RTL8822CE coherent PCIe receive buffers</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d13</string>
++	<string>2.0.2d15</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d13</string>
++	<string>2.0.2d15</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d13-hotspot-5ghz");
++    setProperty("DriverBuild", "2.0.2d15-station-rx");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1895,7 +1895,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d13)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d15)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d13", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d15", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.c
++++ b/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.c
+@@ -130,37 +130,24 @@
+ 	tx_ring->r.head = NULL;
+ }
+ 
+-static void rtw_pci_free_rx_ring_skbs(struct rtw_dev *rtwdev,
+-				      struct rtw_pci_rx_ring *rx_ring)
+-{
+-	struct pci_dev *pdev = to_pci_dev(rtwdev->dev);
+-	struct sk_buff *skb;
+-	int buf_sz = RTK_PCI_RX_BUF_SIZE;
+-	dma_addr_t dma;
+-	int i;
+-
+-	for (i = 0; i < rx_ring->r.len; i++) {
+-		skb = rx_ring->buf[i];
+-		if (!skb)
+-			continue;
+-
+-		dma = *((dma_addr_t *)skb->cb);
+-		dma_unmap_single(&pdev->dev, dma, buf_sz, DMA_FROM_DEVICE);
+-		dev_kfree_skb(skb);
+-		rx_ring->buf[i] = NULL;
+-	}
+-}
+-
+ static void rtw_pci_free_rx_ring(struct rtw_dev *rtwdev,
+-				 struct rtw_pci_rx_ring *rx_ring)
+-{
+-	struct pci_dev *pdev = to_pci_dev(rtwdev->dev);
+-	u8 *head = rx_ring->r.head;
+-	int ring_sz = rx_ring->r.desc_size * rx_ring->r.len;
+-
+-	rtw_pci_free_rx_ring_skbs(rtwdev, rx_ring);
+-
+-	dma_free_coherent(&pdev->dev, ring_sz, head, rx_ring->r.dma);
++				 struct rtw_pci_rx_ring *ring)
++{
++	struct device *dev = rtwdev->dev;
++	u32 i;
++
++	for (i = 0; i < ring->r.len; i++) {
++		struct rtw_pci_rx_slot *slot = &ring->buf[i];
++
++		if (slot->data) {
++			dma_free_coherent(dev, RTK_PCI_RX_BUF_SIZE, slot->data, slot->dma);
++			slot->data = NULL;
++		}
++	}
++	if (ring->r.head)
++		dma_free_coherent(dev, ring->r.len * ring->r.desc_size,
++				  ring->r.head, ring->r.dma);
++	memset(&ring->r, 0, sizeof(ring->r));
+ }
+ 
+ static void rtw_pci_free_trx_ring(struct rtw_dev *rtwdev)
+@@ -212,110 +199,49 @@
+ 	return 0;
+ }
+ 
+-static int rtw_pci_reset_rx_desc(struct rtw_dev *rtwdev, struct sk_buff *skb,
+-				 struct rtw_pci_rx_ring *rx_ring,
+-				 u32 idx, u32 desc_sz)
+-{
+-	struct pci_dev *pdev = to_pci_dev(rtwdev->dev);
+-	struct rtw_pci_rx_buffer_desc *buf_desc;
+-	int buf_sz = RTK_PCI_RX_BUF_SIZE;
+-	dma_addr_t dma;
+-
+-	if (!skb)
++static void rtw_pci_arm_rx_slot(struct rtw_pci_rx_ring *ring, u32 idx)
++{
++	struct rtw_pci_rx_buffer_desc *desc =
++		(struct rtw_pci_rx_buffer_desc *)((u8 *)ring->r.head + idx * ring->r.desc_size);
++
++	memset(desc, 0, ring->r.desc_size);
++	desc->buf_size = cpu_to_le16(RTK_PCI_RX_BUF_SIZE);
++	desc->dma = cpu_to_le32(ring->buf[idx].dma);
++}
++
++static int rtw_pci_init_rx_ring(struct rtw_dev *rtwdev,
++				struct rtw_pci_rx_ring *ring,
++				u8 desc_size, u32 len)
++{
++	struct device *dev = rtwdev->dev;
++	u32 i;
++
++	if (!len || len > ARRAY_SIZE(ring->buf) ||
++	    desc_size < sizeof(struct rtw_pci_rx_buffer_desc))
+ 		return -EINVAL;
+ 
+-	dma = dma_map_single(&pdev->dev, skb->data, buf_sz, DMA_FROM_DEVICE);
+-	if (dma_mapping_error(&pdev->dev, dma))
+-		return -EBUSY;
+-
+-	*((dma_addr_t *)skb->cb) = dma;
+-	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
+-						     idx * desc_sz);
+-	memset(buf_desc, 0, sizeof(*buf_desc));
+-	buf_desc->buf_size = cpu_to_le16(RTK_PCI_RX_BUF_SIZE);
+-	buf_desc->dma = cpu_to_le32(dma);
+-
++	ring->r.head = dma_alloc_coherent(dev, len * desc_size, &ring->r.dma, GFP_KERNEL);
++	if (!ring->r.head)
++		return -ENOMEM;
++	ring->r.len = len;
++	ring->r.desc_size = desc_size;
++	ring->r.wp = 0;
++	ring->r.rp = 0;
++
++	/* The macOS streaming DMA shim uses a bounce buffer. Own a coherent
++	 * buffer per descriptor so reading a frame does not copy the entire slot. */
++	for (i = 0; i < len; i++) {
++		struct rtw_pci_rx_slot *slot = &ring->buf[i];
++
++		slot->data = dma_alloc_coherent(dev, RTK_PCI_RX_BUF_SIZE,
++						&slot->dma, GFP_KERNEL);
++		if (!slot->data) {
++			rtw_pci_free_rx_ring(rtwdev, ring);
++			return -ENOMEM;
++		}
++		rtw_pci_arm_rx_slot(ring, i);
++	}
+ 	return 0;
+-}
+-
+-static void rtw_pci_sync_rx_desc_device(struct rtw_dev *rtwdev, dma_addr_t dma,
+-					struct rtw_pci_rx_ring *rx_ring,
+-					u32 idx, u32 desc_sz)
+-{
+-	struct device *dev = rtwdev->dev;
+-	struct rtw_pci_rx_buffer_desc *buf_desc;
+-	int buf_sz = RTK_PCI_RX_BUF_SIZE;
+-
+-	dma_sync_single_for_device(dev, dma, buf_sz, DMA_FROM_DEVICE);
+-
+-	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
+-						     idx * desc_sz);
+-	memset(buf_desc, 0, sizeof(*buf_desc));
+-	buf_desc->buf_size = cpu_to_le16(RTK_PCI_RX_BUF_SIZE);
+-	buf_desc->dma = cpu_to_le32(dma);
+-}
+-
+-static int rtw_pci_init_rx_ring(struct rtw_dev *rtwdev,
+-				struct rtw_pci_rx_ring *rx_ring,
+-				u8 desc_size, u32 len)
+-{
+-	struct pci_dev *pdev = to_pci_dev(rtwdev->dev);
+-	struct sk_buff *skb = NULL;
+-	dma_addr_t dma;
+-	u8 *head;
+-	int ring_sz = desc_size * len;
+-	int buf_sz = RTK_PCI_RX_BUF_SIZE;
+-	int i, allocated;
+-	int ret = 0;
+-
+-	head = dma_alloc_coherent(&pdev->dev, ring_sz, &dma, GFP_KERNEL);
+-	if (!head) {
+-		rtw_err(rtwdev, "failed to allocate rx ring\n");
+-		return -ENOMEM;
+-	}
+-	rx_ring->r.head = head;
+-
+-	for (i = 0; i < len; i++) {
+-		skb = dev_alloc_skb(buf_sz);
+-		if (!skb) {
+-			allocated = i;
+-			ret = -ENOMEM;
+-			goto err_out;
+-		}
+-
+-		memset(skb->data, 0, buf_sz);
+-		rx_ring->buf[i] = skb;
+-		ret = rtw_pci_reset_rx_desc(rtwdev, skb, rx_ring, i, desc_size);
+-		if (ret) {
+-			allocated = i;
+-			dev_kfree_skb_any(skb);
+-			goto err_out;
+-		}
+-	}
+-
+-	rx_ring->r.dma = dma;
+-	rx_ring->r.len = len;
+-	rx_ring->r.desc_size = desc_size;
+-	rx_ring->r.wp = 0;
+-	rx_ring->r.rp = 0;
+-
+-	return 0;
+-
+-err_out:
+-	for (i = 0; i < allocated; i++) {
+-		skb = rx_ring->buf[i];
+-		if (!skb)
+-			continue;
+-		dma = *((dma_addr_t *)skb->cb);
+-		dma_unmap_single(&pdev->dev, dma, buf_sz, DMA_FROM_DEVICE);
+-		dev_kfree_skb_any(skb);
+-		rx_ring->buf[i] = NULL;
+-	}
+-	dma_free_coherent(&pdev->dev, ring_sz, head, dma);
+-
+-	rtw_err(rtwdev, "failed to init rx buffer\n");
+-
+-	return ret;
+ }
+ 
+ static int rtw_pci_init_trx_ring(struct rtw_dev *rtwdev)
+@@ -1153,26 +1079,22 @@
+ 	struct rtw_pci_rx_ring *ring = &rtwpci->rx_rings[RTW_RX_QUEUE_MPDU];
+ 	struct rtw_rx_pkt_stat pkt_stat;
+ 	struct ieee80211_rx_status rx_status;
+-	struct sk_buff *skb, *new;
++	struct sk_buff *new;
+ 	u32 cur_rp = ring->r.rp;
+ 	u32 count, rx_done = 0;
+ 	u32 pkt_offset;
+ 	u32 pkt_desc_sz = chip->rx_pkt_desc_sz;
+-	u32 buf_desc_sz = chip->rx_buf_desc_sz;
+ 	u32 new_len;
+ 	u8 *rx_desc;
+-	dma_addr_t dma;
+ 
+ 	count = rtw_pci_get_hw_rx_ring_nr(rtwdev, rtwpci);
+ 	count = min(count, limit);
++	/* Read completed DMA writes after observing the hardware producer index. */
++	smp_rmb();
+ 
+ 	while (count--) {
+ 		rtw_pci_dma_check(rtwdev, ring, cur_rp);
+-		skb = ring->buf[cur_rp];
+-		dma = *((dma_addr_t *)skb->cb);
+-		dma_sync_single_for_cpu(rtwdev->dev, dma, RTK_PCI_RX_BUF_SIZE,
+-					DMA_FROM_DEVICE);
+-		rx_desc = skb->data;
++		rx_desc = ring->buf[cur_rp].data;
+ 		if (!rtw_pci_rx_span_valid(rx_desc, pkt_desc_sz, RTK_PCI_RX_BUF_SIZE))
+ 			goto next_rp;
+ 		rtw_rx_query_rx_desc(rtwdev, rx_desc, &pkt_stat, &rx_status);
+@@ -1190,7 +1112,7 @@
+ 			goto next_rp;
+ 
+ 		/* put the DMA data including rx_desc from phy to new skb */
+-		skb_put_data(new, skb->data, new_len);
++		skb_put_data(new, rx_desc, new_len);
+ 
+ 		if (pkt_stat.is_c2h) {
+ 			rtw_fw_c2h_cmd_rx_irqsafe(rtwdev, pkt_offset, new);
+@@ -1206,9 +1128,8 @@
+ 		}
+ 
+ next_rp:
+-		/* new skb delivered to mac80211, re-enable original skb DMA */
+-		rtw_pci_sync_rx_desc_device(rtwdev, dma, ring, cur_rp,
+-					    buf_desc_sz);
++		/* Only the copied skb escapes this poll. Reuse the same DMA slot. */
++		rtw_pci_arm_rx_slot(ring, cur_rp);
+ 
+ 		/* host read next element in ring */
+ 		if (++cur_rp >= ring->r.len)
+@@ -1220,6 +1141,7 @@
+ 	 * of 'wp' that is used to calculate 'count' next time.
+ 	 */
+ 	ring->r.wp = cur_rp;
++	smp_wmb();
+ 	rtw_write16(rtwdev, RTK_PCI_RXBD_IDX_MPDUQ, ring->r.rp);
+ 
+ 	return rx_done;
+--- a/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.h
++++ b/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.h
+@@ -196,9 +196,14 @@
+ 	__le32 dma;
+ };
+ 
++struct rtw_pci_rx_slot {
++	u8 *data;
++	dma_addr_t dma;
++};
++
+ struct rtw_pci_rx_ring {
+ 	struct rtw_pci_ring r;
+-	struct sk_buff *buf[RTK_MAX_RX_DESC_NUM];
++	struct rtw_pci_rx_slot buf[RTK_MAX_RX_DESC_NUM];
+ };
+ 
+ #define RX_TAG_MAX	8192
