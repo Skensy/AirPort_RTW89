@@ -1,0 +1,487 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d16 — RTL8822CE Wi-Fi aggregation and AWDL scheduling</string>
++	<string>AirPort_RTW88 2.0.2d17 — RTL8822CE AWDL burst buffering and paced refill</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d16</string>
++	<string>2.0.2d17</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d16</string>
++	<string>2.0.2d17</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d16", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d17", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d16-wifi-airdrop");
++    setProperty("DriverBuild", "2.0.2d17-awdl-queue");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1895,7 +1895,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d16)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d17)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/RTW88AWDLManager.hpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.hpp
+@@ -73,6 +73,8 @@
+     void recordDataPresence(const uint8_t *mac, const uint8_t *ip);
+     uint32_t expirePublishedPeers(uint8_t *outMacs, uint32_t capacity);
+     bool enqueueActionFrame(mbuf_t m); // consumes the mbuf on every path
++    // On success the manager owns m. On error the caller retains it.
++    int tryEnqueueData(mbuf_t m);
+     bool enqueueData(mbuf_t m); // consumes the mbuf on every path
+     void timerDidFire() { _timerDeadlineUS = 0; }
+     bool tick(); // true when the controller should pull more packets
+@@ -236,7 +238,9 @@
+         uint8_t lastSubtype = 0xff;
+         uint8_t version = 0, deviceClass = 0;
+     } _peers[32];
+-    struct Pending { mbuf_t packet = nullptr; uint64_t queuedUS = 0; } _pending[128];
++    static constexpr unsigned dataQueueCapacity = 512;
++    struct Pending { mbuf_t packet = nullptr; uint64_t queuedUS = 0; } _pending[dataQueueCapacity];
++    uint16_t _queueHighWater = 0;
+     uint16_t _queueHead = 0, _queueCount = 0;
+     struct PendingAction { mbuf_t packet = nullptr; uint64_t queuedUS = 0; } _pendingActions[32];
+     uint8_t _actionQueueHead = 0, _actionQueueCount = 0;
+--- a/Feixiao/src/kext/RTW88AWDLManager.cpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.cpp
+@@ -6,6 +6,7 @@
+ #include "RTW88AWDLManager.hpp"
+ #include "RTW88IEEE80211.hpp"
+ #include <kern/clock.h>
++#include <sys/errno.h>
+ #include <mach/mach_time.h>
+ 
+ namespace {
+@@ -741,34 +742,50 @@
+     if (_backend) _backend->awdlResetRateLearning();
+ }
+ 
++int RTW88AWDLManager::tryEnqueueData(mbuf_t m)
++{
++    int error = ENETDOWN;
++    awdlGated<void>(_workLoop, _owner, [&]() {
++        ++_dataEnqueueAttempts;
++        if (!m) {
++            error = EINVAL;
++            return;
++        }
++        if (_radioSuspended || !scheduleReady()) {
++            ++_dataDropNotReady;
++            ++_dataDropped;
++            return;
++        }
++        const size_t length = mbuf_pkthdr_len(m);
++        if (length < 14 || length > 4096) {
++            ++_dataDropBadLength;
++            ++_dataDropped;
++            error = EMSGSIZE;
++            return;
++        }
++        if (_queueCount == dataQueueCapacity) {
++            ++_dataDropQueueFull;
++            ++_dataDropped;
++            error = ENOBUFS;
++            return;
++        }
++        Pending &entry = _pending[(_queueHead + _queueCount) % dataQueueCapacity];
++        entry.packet = m;
++        entry.queuedUS = nowUS();
++        ++_queueCount;
++        ++_dataEnqueued;
++        if (_queueCount > _queueHighWater) _queueHighWater = _queueCount;
++        if (_queueCount == 1) arm(1);
++        error = 0;
++    });
++    return error;
++}
++
+ bool RTW88AWDLManager::enqueueData(mbuf_t m)
+ {
+-    return awdlGated<bool>(_workLoop, _owner, [&]() -> bool {
+-    ++_dataEnqueueAttempts;
+-    if (!m) return false;
+-    const size_t length = mbuf_pkthdr_len(m);
+-    if (!_syncEnabled || !_awdlInterface || !_airTemplate) {
+-        mbuf_freem(m); ++_dataDropped; ++_dataDropNotReady;
+-        publishStats();
+-        return false;
+-    }
+-    if (length < 14 || length > 4096) {
+-        mbuf_freem(m); ++_dataDropped; ++_dataDropBadLength;
+-        publishStats();
+-        return false;
+-    }
+-    if (_queueCount == 128) {
+-        mbuf_freem(m); ++_dataDropped; ++_dataDropQueueFull;
+-        publishStats();
+-        return false;
+-    }
+-    Pending &entry = _pending[(_queueHead + _queueCount) % 128];
+-    entry.packet = m; entry.queuedUS = nowUS();
+-    ++_queueCount; ++_dataEnqueued;
+-    // Re-arming on every enqueue can postpone the drain during a TCP burst.
+-    if (_queueCount == 1) arm(1);
+-    return true;
+-    });
++    if (!tryEnqueueData(m)) return true;
++    if (m) mbuf_freem(m);
++    return false;
+ }
+ 
+ bool RTW88AWDLManager::observeAction(const uint8_t *frame, uint32_t length, int8_t rssi,
+@@ -982,6 +999,8 @@
+     const unsigned count = _queueCount;
+     if (!count) return;
+     unsigned submitted = 0;
++    bool retainedPrefix = false;
++    bool fastUnicast = false;
+     bool paced = false;
+     const uint32_t noAck = _backend->awdlTxStatusNoAck();
+     if (noAck != _lastNoAck) {
+@@ -990,9 +1009,10 @@
+         _backend->awdlResetRateLearning();
+     }
+     for (unsigned i = 0; i < count; ++i) {
+-        Pending entry = _pending[_queueHead];
++        const uint16_t head = _queueHead;
++        Pending entry = _pending[head];
+         _pending[_queueHead] = {};
+-        _queueHead = (_queueHead + 1) % 128;
++        _queueHead = (_queueHead + 1) % dataQueueCapacity;
+         --_queueCount;
+         uint8_t destination[6] = {};
+         /* The TCP stack starts retransmitting long before the old 2-3 second
+@@ -1067,7 +1087,11 @@
+             // Ethernet to AWDL adds 26 bytes, plus four bytes of FCS. Allow
+             // time for the preamble, contention and ACK; retain the 3 TU guard.
+             const uint64_t bits = (mbuf_pkthdr_len(entry.packet) + 30) * 8;
+-            finishUS = start + 320 + (bits + mbps - 1) / mbps;
++            // At firmware-confirmed unicast rates >=36 Mbps allow 220 us
++            // for preamble, channel access and ACK. Retain the conservative
++            // allowance for discovery, low rates and the no-ACK fallback.
++            const unsigned overheadUS = (!multicast && mbps >= 36) ? 220 : 320;
++            finishUS = start + overheadUS + (bits + mbps - 1) / mbps;
+             // Limit queued airtime even when enqueue or control wakes us early.
+             // Let one long base-rate frame start on an idle ring.
+             paced = submitted >= (mbps > 6 ? maxTxBurst : 1U) ||
+@@ -1080,6 +1104,7 @@
+                 if (_backend->txAWDLDataFrame(entry.packet, mbps, window.channel,
+                                               generation)) {
+                     _dataTxBusyUntilUS = finishUS;
++                    if (!multicast && mbps >= 36) fastUnicast = true;
+                     if (cachedSignal) ++_dataTxCachedSignal;
+                     const unsigned rate = RTW88AWDL::rateIndex(mbps);
+                     if (rate < RTW88AWDL::rateTierCount) ++_dataTxRate[rate];
+@@ -1104,12 +1129,25 @@
+         } else if (ready) {
+             // Keep the remaining eligible packets in FIFO order for the next tick.
+             ++_dataTxPacedDefers;
+-        }
+-
+-        _pending[(_queueHead + _queueCount) % 128] = entry;
++            // Nothing ahead was rotated to the tail. Restoring this head
++            // leaves the entire unsent suffix in FIFO order in O(1).
++            if (!retainedPrefix) {
++                _queueHead = head;
++                _pending[head] = entry;
++                ++_queueCount;
++                break;
++            }
++        }
++
++        retainedPrefix = true;
++        _pending[(_queueHead + _queueCount) % dataQueueCapacity] = entry;
+         ++_queueCount;
+     }
+     if (submitted > 1) ++_dataTxBurstTicks;
++    // Refill before the four-millisecond airtime budget drains. tick()
++    // recomputes both windows and checks DMA room before sending again.
++    if (fastUnicast && _queueCount && window.remainingUS > 3 * 1024 + 2000)
++        arm(2);
+ }
+ 
+ void RTW88AWDLManager::publishStats()
+@@ -1253,6 +1291,8 @@
+     _owner->setProperty("AWDL_DATA_DEFER_RADIO_BUSY", (uint64_t)_dataDeferredRadioBusy, 32);
+     _owner->setProperty("AWDL_DATA_MULTICAST_PEER_WINDOW", (uint64_t)_dataMulticastPeerWindow, 32);
+     _owner->setProperty("AWDL_DATA_MULTICAST_FALLBACK_WINDOW", (uint64_t)_dataMulticastFallbackWindow, 32);
++    _owner->setProperty("AWDL_DATA_QUEUE_CAPACITY", (uint64_t)dataQueueCapacity, 32);
++    _owner->setProperty("AWDL_DATA_QUEUE_HIGH_WATER", (uint64_t)_queueHighWater, 32);
+     _owner->setProperty("AWDL_QUEUE_DEPTH", (uint64_t)_queueCount, 32);
+     _owner->setProperty("AWDL_BLOCKED_WINDOWS", (uint64_t)_blockedWindows, 32);
+     _owner->setProperty("AWDL_WINDOW_SKIPS", (uint64_t)_windowSkips, 32);
+@@ -1496,15 +1536,12 @@
+         }
+         if (inUsableWindow) ++_blockedWindows;
+         else ++_windowSkips;
+-        // Expire old packets even while STA owns the radio.
+-        for (auto &entry : _pending) {
+-            if (entry.packet && now > entry.queuedUS + 1200000ULL) {
+-                // Keep queue invariants: drainData expires without transmitting
+-                // with a zero channel and a non-multicast slot.
+-                RTW88AWDL::Window unavailable; unavailable.slot = 1;
+-                drainData(now, unavailable);
+-                break;
+-            }
++        // Survivors keep their admission order, so the head is oldest.
++        if (_queueCount && now >= _pending[_queueHead].queuedUS &&
++            now - _pending[_queueHead].queuedUS > 1200000ULL) {
++            RTW88AWDL::Window unavailable;
++            unavailable.slot = 1;
++            drainData(now, unavailable);
+         }
+     }
+     if (now >= _lastStatsUS + 1000000) { publishStats(); _lastStatsUS = now; }
+--- a/Feixiao/src/kext/AirportRTW88.hpp
++++ b/Feixiao/src/kext/AirportRTW88.hpp
+@@ -186,7 +186,7 @@
+      * and private IO80211 dequeue ABIs while leaving en0 completely untouched. */
+     bool attachAWDLOutputFilter(IO80211VirtualInterface *interface);
+     void detachAWDLOutputFilter();
+-    bool handleAWDLOutput(ifnet_t interface, protocol_family_t protocol, mbuf_t m);
++    errno_t handleAWDLOutput(ifnet_t interface, protocol_family_t protocol, mbuf_t m);
+ 
+     /* Puros virtuales de IO80211Controller que hay que implementar si o si
+      * para que la clase no quede abstracta (encontrados por el compilador,
+@@ -296,6 +296,8 @@
+     uint32_t                _awdlOutputFilterSeen = 0;
+     uint32_t                _awdlOutputFilterCaptured = 0;
+     uint32_t                _awdlOutputFilterDropped = 0;
++    uint32_t                _awdlOutputFilterProtocol = 0;
++    uint64_t                _awdlFilterStatsDeadline = 0;
+     /* Sonoma + OCLP legacy IO80211 can service CoreWiFi scans entirely from
+      * the family cache and issue only GET SCAN_RESULT calls.  Remember whether
+      * we already performed the one demand-driven bootstrap scan for an empty
+--- a/Feixiao/src/kext/AirportRTW88AWDL.cpp
++++ b/Feixiao/src/kext/AirportRTW88AWDL.cpp
+@@ -8,6 +8,8 @@
+ #include "AirportRTW88.hpp"
+ #include "AirportRTW88Interface.hpp"
+ #include <net/bpf.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
+ #include <sys/kpi_mbuf.h>
+ #include <net/kpi_interface.h>
+ #include <net/if_dl.h>
+@@ -26,12 +28,9 @@
+ {
+     auto *controller = static_cast<AirportRTW88 *>(cookie);
+     if (!controller || !interface || !data || !*data) return 0;
+-    if (controller->handleAWDLOutput(interface, protocol, *data)) {
+-        mbuf_freem(*data);
+-        *data = nullptr;
+-        return EJUSTRETURN; // clone consumed; do not queue the original again
+-    }
+-    return 0;
++    const errno_t result = controller->handleAWDLOutput(interface, protocol, *data);
++    if (result == EJUSTRETURN) *data = nullptr; // the manager owns the chain
++    return result;
+ }
+ 
+ static void rtw88AWDLFilterDetached(void *, ifnet_t)
+@@ -84,45 +83,33 @@
+     iflt_detach(ref);
+ }
+ 
+-bool AirportRTW88::handleAWDLOutput(ifnet_t interface, protocol_family_t protocol, mbuf_t m)
++errno_t AirportRTW88::handleAWDLOutput(ifnet_t interface, protocol_family_t protocol, mbuf_t m)
+ {
+     if (!m || !interface || __atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE) ||
+-        !_awdlManager || !_awdlManager->scheduleReady()) return false;
+-
+-    ++_awdlOutputFilterSeen;
++        !_awdlManager || !_awdlManager->scheduleReady()) return 0;
++
++    __atomic_add_fetch(&_awdlOutputFilterSeen, 1U, __ATOMIC_RELAXED);
+     const size_t len = mbuf_pkthdr_len(m);
+     const size_t hdrLen = ifnet_hdrlen(interface);
+     if (hdrLen < 14 || len < hdrLen || len > 4096) {
+-        ++_awdlOutputFilterDropped;
+-        return false;
+-    }
+-
+-    /* The interface-filter KPI sees the complete L2 packet, which is exactly
+-     * the input expected by RTW88AWDLManager::enqueueData().  Duplicate it so
+-     * the caller can consume the original only after capture succeeds. */
+-    mbuf_t clone = nullptr;
+-    if (mbuf_dup(m, MBUF_DONTWAIT, &clone) != 0 || !clone) {
+-        ++_awdlOutputFilterDropped;
+-        return false;
+-    }
+-
+-    /* AWDL raw TX cannot rely on en0/awdl0 hardware checksum offload.  Resolve
+-     * any pending outbound checksum request in software on the private clone. */
++        __atomic_add_fetch(&_awdlOutputFilterDropped, 1U, __ATOMIC_RELAXED);
++        return 0;
++    }
++
++    // The filter receives a complete Ethernet chain. Finalize and tap it
++    // before transferring ownership because the timer can consume it as
++    // soon as the gated enqueue returns.
+     if (protocol == PF_INET || protocol == PF_INET6)
+-        mbuf_outbound_finalize(clone, (uint32_t)protocol, hdrLen);
+-    mbuf_pkthdr_setlen(clone, len);
+-
+-    // Captured packets return EJUSTRETURN before IO80211's normal output tap.
+-    // Publish the finalized Ethernet packet for BPF diagnostics exactly once.
+-    bpf_tap_out(interface, DLT_EN10MB, clone, nullptr, 0);
+-    if (_awdlManager->enqueueData(clone)) ++_awdlOutputFilterCaptured;
+-    else ++_awdlOutputFilterDropped; /* enqueueData consumes clone either way */
+-
+-    setProperty("AWDL_OUTPUT_FILTER_SEEN", (uint64_t)_awdlOutputFilterSeen, 32);
+-    setProperty("AWDL_OUTPUT_FILTER_CAPTURED", (uint64_t)_awdlOutputFilterCaptured, 32);
+-    setProperty("AWDL_OUTPUT_FILTER_DROPPED", (uint64_t)_awdlOutputFilterDropped, 32);
+-    setProperty("AWDL_OUTPUT_FILTER_PROTOCOL", (uint64_t)protocol, 32);
+-    return true; // enqueueData consumed the clone, including queue-full drops
++        mbuf_outbound_finalize(m, (uint32_t)protocol, hdrLen);
++    bpf_tap_out(interface, DLT_EN10MB, m, nullptr, 0);
++    __atomic_store_n(&_awdlOutputFilterProtocol, (uint32_t)protocol, __ATOMIC_RELAXED);
++    const int error = _awdlManager->tryEnqueueData(m);
++    if (error) {
++        __atomic_add_fetch(&_awdlOutputFilterDropped, 1U, __ATOMIC_RELAXED);
++        return error; // ordinary filter errors leave the chain for DLIL to free
++    }
++    __atomic_add_fetch(&_awdlOutputFilterCaptured, 1U, __ATOMIC_RELAXED);
++    return EJUSTRETURN;
+ }
+ 
+ static const char *rtw88VifRoleName(UInt role)
+@@ -785,7 +772,7 @@
+ 
+     if (!_awdlManager || !_awdlManager->scheduleReady()) return;
+ 
+-    /* Drain packets that bypassed capture (startup or allocation failure).
++    /* Drain packets that bypassed capture during startup.
+      * Captured packets return EJUSTRETURN and never enter this queue. */
+     /* Ventura's IO80211VirtualInterface has its own private output queues.
+      * requestPacketTx is the controller's opportunity to drain them. The
+@@ -853,6 +840,13 @@
+         if (vif) (void)self->attachAWDLOutputFilter(vif);
+     }
+ 
++    if (mach_absolute_time() >= self->_awdlFilterStatsDeadline) {
++        clock_interval_to_deadline(1000, kMillisecondScale, &self->_awdlFilterStatsDeadline);
++        self->setProperty("AWDL_OUTPUT_FILTER_SEEN", (uint64_t)__atomic_load_n(&self->_awdlOutputFilterSeen, __ATOMIC_RELAXED), 32);
++        self->setProperty("AWDL_OUTPUT_FILTER_CAPTURED", (uint64_t)__atomic_load_n(&self->_awdlOutputFilterCaptured, __ATOMIC_RELAXED), 32);
++        self->setProperty("AWDL_OUTPUT_FILTER_DROPPED", (uint64_t)__atomic_load_n(&self->_awdlOutputFilterDropped, __ATOMIC_RELAXED), 32);
++        self->setProperty("AWDL_OUTPUT_FILTER_PROTOCOL", (uint64_t)__atomic_load_n(&self->_awdlOutputFilterProtocol, __ATOMIC_RELAXED), 32);
++    }
+     const bool ready = self->_awdlManager->tick();
+     if (ready) {
+         auto *vif = self->_awdlManager->awdlInterface();
+--- a/Feixiao/tests/test_v214_awdl_output_ownership.py
++++ b/Feixiao/tests/test_v214_awdl_output_ownership.py
+@@ -4,30 +4,29 @@
+ root=Path(__file__).resolve().parents[1]
+ s=(root/'src/kext/AirportRTW88AWDL.cpp').read_text()
+ filter=s[s.index('static errno_t rtw88AWDLOutputFilter'):s.index('static void rtw88AWDLFilterDetached')]
+-handler=s[s.index('bool AirportRTW88::handleAWDLOutput'):s.index('static const char *rtw88VifRoleName')]
++handler=s[s.index('errno_t AirportRTW88::handleAWDLOutput'):s.index('static const char *rtw88VifRoleName')]
+ pre=r'''
+ #include <cassert>
++#include <cerrno>
+ #include <cstdint>
+ #include <cstddef>
+ #include <cstring>
+ using errno_t=int;using protocol_family_t=int;using ifnet_t=void*;
+-constexpr int EJUSTRETURN=-2,PF_INET=2,PF_INET6=30,MBUF_DONTWAIT=0;
++constexpr int EJUSTRETURN=-2,PF_INET=2,PF_INET6=30;
+ struct Packet{size_t n=80;bool finalized=false;};using mbuf_t=Packet*;
+-int live=0,freed=0,finalized=0,tapped=0;bool failDup=false;size_t header=14;
++int live=0,freed=0,finalized=0,tapped=0;size_t header=14;
+ mbuf_t packet(size_t n=80){++live;auto*p=new Packet;p->n=n;return p;}
+ void mbuf_freem(mbuf_t p){assert(p);--live;++freed;delete p;}
+ size_t mbuf_pkthdr_len(mbuf_t p){return p->n;}
+ size_t ifnet_hdrlen(ifnet_t){return header;}
+-int mbuf_dup(mbuf_t p,int,mbuf_t*out){if(failDup)return 1;*out=packet(p->n);return 0;}
+-void mbuf_pkthdr_setlen(mbuf_t p,size_t n){p->n=n;}
+ void mbuf_outbound_finalize(mbuf_t p,uint32_t,size_t n){assert(n==14);p->finalized=true;++finalized;}
+ constexpr int DLT_EN10MB=1;
+ void bpf_tap_out(ifnet_t iface,int dlt,mbuf_t p,void*h,size_t n){assert(iface&&dlt==DLT_EN10MB&&p->finalized&&!h&&!n);++tapped;}
+ struct Manager{bool ready=true,full=false;int queued=0;bool scheduleReady(){return ready;}
+- bool enqueueData(mbuf_t p){assert(p->finalized);bool ok=!full;if(ok)++queued;mbuf_freem(p);return ok;}};
+-struct AirportRTW88{int _shutdown=0;Manager *_awdlManager=nullptr;unsigned _awdlOutputFilterSeen=0,_awdlOutputFilterDropped=0,_awdlOutputFilterCaptured=0;
++ int tryEnqueueData(mbuf_t p){assert(p->finalized);if(full)return ENOBUFS;++queued;mbuf_freem(p);return 0;}};
++struct AirportRTW88{int _shutdown=0;Manager *_awdlManager=nullptr;unsigned _awdlOutputFilterSeen=0,_awdlOutputFilterDropped=0,_awdlOutputFilterCaptured=0,_awdlOutputFilterProtocol=0;
+  void setProperty(const char*,uint64_t,unsigned){}
+- bool handleAWDLOutput(ifnet_t,protocol_family_t,mbuf_t);
++ errno_t handleAWDLOutput(ifnet_t,protocol_family_t,mbuf_t);
+ };
+ '''
+ main=r'''
+@@ -37,13 +36,15 @@
+   for(int i=0;i<1024;i++){auto*p=packet();assert(rtw88AWDLOutputFilter(&c,iface,pf,&p)==EJUSTRETURN);assert(!p&&live==0);}
+  }
+  assert(mgr.queued==2048&&finalized==2048&&tapped==2048);
+- mgr.full=true;auto*p=packet();assert(rtw88AWDLOutputFilter(&c,iface,PF_INET6,&p)==EJUSTRETURN&&!p&&live==0);mgr.full=false;
+- // A failed capture preserves original ownership for the IO80211 fallback.
+- failDup=true;p=packet();assert(rtw88AWDLOutputFilter(&c,iface,PF_INET6,&p)==0&&p&&live==1);mbuf_freem(p);failDup=false;
++ // DLIL frees the original chain on a real filter error. The driver
++ // must neither free it nor report a successful interception.
++ mgr.full=true;auto*p=packet();auto*original=p;
++ assert(rtw88AWDLOutputFilter(&c,iface,PF_INET6,&p)==ENOBUFS && p==original && live==1);
++ mbuf_freem(p);mgr.full=false;
+  mgr.ready=false;p=packet();assert(rtw88AWDLOutputFilter(&c,iface,PF_INET6,&p)==0&&live==1);mbuf_freem(p);mgr.ready=true;
+  c._shutdown=1;p=packet();assert(rtw88AWDLOutputFilter(&c,iface,PF_INET6,&p)==0&&live==1);mbuf_freem(p);c._shutdown=0;
+  p=packet(10);assert(rtw88AWDLOutputFilter(&c,iface,PF_INET6,&p)==0&&live==1);mbuf_freem(p);
+- assert(!live&&c._awdlOutputFilterCaptured==2048&&c._awdlOutputFilterDropped==3);
++ assert(!live&&c._awdlOutputFilterCaptured==2048&&c._awdlOutputFilterDropped==2 && freed==2052);
+ }
+ '''
+ with tempfile.TemporaryDirectory() as td:
+@@ -51,4 +52,4 @@
+  sdk=subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()
+  subprocess.run(['xcrun','clang++','-std=c++17','-fsanitize='+os.environ.get('RTW88_TEST_SANITIZERS','address,undefined'),'-isysroot',sdk,'-isystem',sdk+'/usr/include/c++/v1',str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+  subprocess.run([str(p/'test')],check=True)
+-print('PASS: 2048 single-owner captures, IPv4/IPv6 checksum finalization, queue full, allocation failure, disabled schedule, shutdown, short frame')
++print('PASS: 2048 single-owner captures, IPv4/IPv6 checksum finalization, explicit ENOBUFS, disabled schedule, shutdown, short frame')
+--- a/Feixiao/tests/test_v213_awdl_integrated.py
++++ b/Feixiao/tests/test_v213_awdl_integrated.py
+@@ -93,7 +93,7 @@
+   drain();
+   const unsigned sent=m._dataTxRate[tier]-before;
+   const unsigned mbps=rateLadder[tier].mbps;
+-  const unsigned airtime=320+(1530*8+mbps-1)/mbps;
++  const unsigned airtime=(mbps>=36?220:320)+(1530*8+mbps-1)/mbps;
+   assert(sent>0 && sent<=m.maxTxBurst && hw.rateTx[tier]==sent);
+   assert(m._dataTxBusyUntilUS==testNow+sent*airtime && sent*airtime<=4000);
+  }
+--- a/Feixiao/tests/test_v22_awdl_manager_runtime.py
++++ b/Feixiao/tests/test_v22_awdl_manager_runtime.py
+@@ -94,7 +94,7 @@
+  testNow+=4000;m.tick();m.publishStats();assert(hw.data==sent&&owner.props["AWDL_QUEUE_DEPTH"]==1);
+  testNow+=2000001;m.tick();m.publishStats();assert(owner.props["AWDL_QUEUE_DEPTH"]==0);
+  // Bounded queue, shutdown frees every owned mbuf; template GET survives disable.
+- for(unsigned i=0;i<128;++i)assert(m.enqueueData(packet(peerMac)));
++ m.publishStats();for(unsigned i=0;i<owner.props["AWDL_DATA_QUEUE_CAPACITY"];++i)assert(m.enqueueData(packet(peerMac)));
+  assert(!m.enqueueData(packet(peerMac)));m.setSyncEnabled(false);assert(mbufs==0);
+  unsigned actions=hw.actions;testNow+=1000000;assert(!m.tick()&&hw.actions==actions);
+  m.clearVirtualInterface(&vif);m.reset();assert(loop.attached==0&&allocations==0&&mbufs==0);
