@@ -1,0 +1,465 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d17 — RTL8822CE AWDL burst buffering and paced refill</string>
++	<string>AirPort_RTW88 2.0.2d18 — RTL8822CE AWDL transmit-space wakeup</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d17</string>
++	<string>2.0.2d18</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d17</string>
++	<string>2.0.2d18</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d17", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d18", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d17-awdl-queue");
++    setProperty("DriverBuild", "2.0.2d18-awdl-flow");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1895,7 +1895,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d17)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d18)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/RTW88AWDLManager.hpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.hpp
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOReturn.h>
+ #include <IOKit/IOTimerEventSource.h>
+@@ -75,6 +76,9 @@
+     bool enqueueActionFrame(mbuf_t m); // consumes the mbuf on every path
+     // On success the manager owns m. On error the caller retains it.
+     int tryEnqueueData(mbuf_t m);
++    void setFilterAttached(bool attached);
++    bool filterReady() const;
++    int enqueueFilterData(mbuf_t m);
+     bool enqueueData(mbuf_t m); // consumes the mbuf on every path
+     void timerDidFire() { _timerDeadlineUS = 0; }
+     bool tick(); // true when the controller should pull more packets
+@@ -160,6 +164,9 @@
+     void cancelTimer();
+     uint64_t _timerDeadlineUS = 0;
+     void flushData();
++    void collectFilterData();
++    void collectFilterDataLocked();
++    void releaseDataSlots(unsigned count);
+     void drainData(uint64_t now, const RTW88AWDL::Window &window);
+     static uint64_t nowUS();
+     uint64_t hostTimeForRxTSF(uint32_t tsfLow, bool valid, uint64_t hostNow);
+@@ -240,7 +247,16 @@
+     } _peers[32];
+     static constexpr unsigned dataQueueCapacity = 512;
+     struct Pending { mbuf_t packet = nullptr; uint64_t queuedUS = 0; } _pending[dataQueueCapacity];
+-    uint16_t _queueHighWater = 0;
++    // The two FIFO stages share one 512-packet budget. Only the radio work
++    // loop touches _pending. BSD producers never need its gate to finish.
++    Pending _incoming[dataQueueCapacity]{};
++    uint16_t _incomingHead = 0, _incomingCount = 0;
++    IOLock *_inputLock = nullptr;
++    bool _filterAttached = false, _inputReady = false, _inputThrottled = false;
++    uint32_t _inputEpoch = 0;
++    uint16_t _outstanding = 0, _queueHighWater = 0, _waiters = 0;
++    uint32_t _waits = 0, _wakeBatches = 0, _waitTimeouts = 0, _nativeWakes = 0;
++    uint32_t _filterAccepted = 0, _filterFull = 0, _filterAborted = 0;
+     uint16_t _queueHead = 0, _queueCount = 0;
+     struct PendingAction { mbuf_t packet = nullptr; uint64_t queuedUS = 0; } _pendingActions[32];
+     uint8_t _actionQueueHead = 0, _actionQueueCount = 0;
+--- a/Feixiao/src/kext/RTW88AWDLManager.cpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.cpp
+@@ -38,6 +38,7 @@
+ RTW88AWDLManager::~RTW88AWDLManager()
+ {
+     reset();
++    if (_inputLock) IOLockFree(_inputLock);
+ }
+ 
+ bool RTW88AWDLManager::init(RTW88IEEE80211 *backend, IOWorkLoop *workLoop,
+@@ -45,6 +46,8 @@
+ {
+     if (!backend || !workLoop || !owner || !action)
+         return false;
++    _inputLock = IOLockAlloc();
++    if (!_inputLock) return false;
+     _backend = backend;
+     _workLoop = workLoop;
+     _owner = owner;
+@@ -731,13 +734,132 @@
+     }
+ }
+ 
++void RTW88AWDLManager::setFilterAttached(bool attached)
++{
++    if (!_inputLock) return;
++    IOLockLock(_inputLock);
++    _filterAttached = attached;
++    if (!attached) {
++        ++_inputEpoch;
++        if (_waiters) IOLockWakeup(_inputLock, &_outstanding, false);
++    }
++    IOLockUnlock(_inputLock);
++}
++
++bool RTW88AWDLManager::filterReady() const
++{
++    IOLockLock(_inputLock);
++    const bool ready = _filterAttached && _inputReady;
++    IOLockUnlock(_inputLock);
++    return ready;
++}
++
++int RTW88AWDLManager::enqueueFilterData(mbuf_t m)
++{
++    // The interface filter has validated the entire Ethernet chain. Sleeping
++    // holds neither the IO80211 gate nor the input lock. Only a caller outside
++    // the radio work loop may wait for the timer that drains this queue.
++    const bool mayWait = !_workLoop->inGate() && !_workLoop->onThread();
++    IOLockLock(_inputLock);
++    const uint32_t epoch = _inputEpoch;
++    if (_inputThrottled && _filterAttached && _inputReady && mayWait && _waiters < 16) {
++        uint64_t deadline;
++        clock_interval_to_deadline(250, kMillisecondScale, &deadline);
++        ++_waiters;
++        ++_waits;
++        while (_inputThrottled && epoch == _inputEpoch) {
++            const int result = IOLockSleepDeadline(_inputLock, &_outstanding, deadline, THREAD_ABORTSAFE);
++            if (result != THREAD_AWAKENED) {
++                if (result == THREAD_TIMED_OUT) ++_waitTimeouts;
++                else {
++                    --_waiters;
++                    ++_filterAborted;
++                    IOLockUnlock(_inputLock);
++                    return EINTR;
++                }
++                break;
++            }
++        }
++        --_waiters;
++    }
++    int error = 0;
++    if (!_filterAttached || !_inputReady || epoch != _inputEpoch) {
++        ++_filterAborted;
++        error = ENETDOWN;
++    } else if (_outstanding == dataQueueCapacity) {
++        ++_filterFull;
++        error = ENOBUFS;
++    } else {
++        auto &entry = _incoming[(_incomingHead + _incomingCount) % dataQueueCapacity];
++        entry.packet = m;
++        entry.queuedUS = nowUS();
++        ++_incomingCount;
++        ++_filterAccepted;
++        ++_outstanding;
++        if (_outstanding > _queueHighWater) _queueHighWater = _outstanding;
++        if (_outstanding == dataQueueCapacity) _inputThrottled = true;
++    }
++    IOLockUnlock(_inputLock);
++    return error;
++}
++
++void RTW88AWDLManager::collectFilterData()
++{
++    // Called with the work loop gate closed. Moving a packet between stages
++    // does not release its slot or change its original expiry timestamp.
++    IOLockLock(_inputLock);
++    collectFilterDataLocked();
++    IOLockUnlock(_inputLock);
++}
++
++void RTW88AWDLManager::collectFilterDataLocked()
++{
++    while (_incomingCount) {
++        _pending[(_queueHead + _queueCount) % dataQueueCapacity] = _incoming[_incomingHead];
++        _incoming[_incomingHead] = {};
++        _incomingHead = (_incomingHead + 1) % dataQueueCapacity;
++        --_incomingCount;
++        ++_queueCount;
++    }
++}
++
++void RTW88AWDLManager::releaseDataSlots(unsigned count)
++{
++    if (!count) return;
++    IOLockLock(_inputLock);
++    _outstanding -= count;
++    bool signalInterface = false;
++    if (_inputThrottled && _outstanding <= dataQueueCapacity - 8) {
++        _inputThrottled = false;
++        signalInterface = _inputReady && _filterAttached && _awdlInterface;
++        if (signalInterface) ++_nativeWakes;
++        if (_waiters) {
++            ++_wakeBatches;
++            IOLockWakeup(_inputLock, &_outstanding, false);
++        }
++    }
++    IOLockUnlock(_inputLock);
++    // Apple owns the virtual TXSTART output thread. Signal it outside the
++    // producer lock, on the work loop which owns the live VIF.
++    if (signalInterface) _awdlInterface->signalOutputThread();
++}
++
+ void RTW88AWDLManager::flushData()
+ {
++    if (!_inputLock) return;
++    IOLockLock(_inputLock);
++    _inputReady = false;
++    ++_inputEpoch;
++    if (_waiters) IOLockWakeup(_inputLock, &_outstanding, false);
++    IOLockUnlock(_inputLock);
++    collectFilterData();
++    const unsigned flushed = _queueCount;
+     for (auto &entry : _pending) {
+         if (entry.packet) { mbuf_freem(entry.packet); ++_dataDropped; }
+         entry.packet = nullptr; entry.queuedUS = 0;
+     }
+     _queueHead = _queueCount = 0;
++    releaseDataSlots(flushed);
+     _dataTxBusyUntilUS = _fastRetryAfterUS = 0;
+     if (_backend) _backend->awdlResetRateLearning();
+ }
+@@ -763,18 +885,24 @@
+             error = EMSGSIZE;
+             return;
+         }
+-        if (_queueCount == dataQueueCapacity) {
++        IOLockLock(_inputLock);
++        collectFilterDataLocked();
++        if (_outstanding == dataQueueCapacity) {
++            IOLockUnlock(_inputLock);
+             ++_dataDropQueueFull;
+             ++_dataDropped;
+             error = ENOBUFS;
+             return;
+         }
++        ++_outstanding;
++        if (_outstanding > _queueHighWater) _queueHighWater = _outstanding;
++        if (_outstanding == dataQueueCapacity) _inputThrottled = true;
+         Pending &entry = _pending[(_queueHead + _queueCount) % dataQueueCapacity];
+         entry.packet = m;
+         entry.queuedUS = nowUS();
+         ++_queueCount;
+         ++_dataEnqueued;
+-        if (_queueCount > _queueHighWater) _queueHighWater = _queueCount;
++        IOLockUnlock(_inputLock);
+         if (_queueCount == 1) arm(1);
+         error = 0;
+     });
+@@ -999,6 +1127,7 @@
+     const unsigned count = _queueCount;
+     if (!count) return;
+     unsigned submitted = 0;
++    unsigned discarded = 0;
+     bool retainedPrefix = false;
+     bool fastUnicast = false;
+     bool paced = false;
+@@ -1025,6 +1154,7 @@
+         const bool invalid = !entry.packet || now < entry.queuedUS;
+         const bool expired = !invalid && now - entry.queuedUS > 1200000ULL;
+         if (invalid || expired || mbuf_copydata(entry.packet, 0, 6, destination) != 0) {
++            ++discarded;
+             if (invalid)
+                 ++_dataDropInvalidEntry;
+             else if (expired)
+@@ -1143,6 +1273,7 @@
+         _pending[(_queueHead + _queueCount) % dataQueueCapacity] = entry;
+         ++_queueCount;
+     }
++    releaseDataSlots(submitted + discarded);
+     if (submitted > 1) ++_dataTxBurstTicks;
+     // Refill before the four-millisecond airtime budget drains. tick()
+     // recomputes both windows and checks DMA room before sending again.
+@@ -1276,12 +1407,22 @@
+     _owner->setProperty("AWDL_PEER_SLOT_RESETS", (uint64_t)_peerSlotResets, 32);
+     _owner->setProperty("AWDL_PEER_TABLE_DROPS", (uint64_t)_peerTableDrops, 32);
+     _owner->setProperty("AWDL_DATA_QUEUE_MAX_AGE_US", (uint64_t)1200000, 32);
+-    _owner->setProperty("AWDL_DATA_ENQUEUE_ATTEMPTS", (uint64_t)_dataEnqueueAttempts, 32);
+-    _owner->setProperty("AWDL_DATA_ENQUEUED", (uint64_t)_dataEnqueued, 32);
+-    _owner->setProperty("AWDL_DATA_DROPPED", (uint64_t)_dataDropped, 32);
++    IOLockLock(_inputLock);
++    const unsigned outstanding = _outstanding, highWater = _queueHighWater;
++    const unsigned accepted = _filterAccepted, full = _filterFull, aborted = _filterAborted;
++    const unsigned waits = _waits, wakes = _wakeBatches, timeouts = _waitTimeouts, nativeWakes = _nativeWakes;
++    IOLockUnlock(_inputLock);
++    _owner->setProperty("AWDL_DATA_SPACE_WAITS", (uint64_t)waits, 32);
++    _owner->setProperty("AWDL_DATA_SPACE_WAKES", (uint64_t)wakes, 32);
++    _owner->setProperty("AWDL_DATA_SPACE_TIMEOUTS", (uint64_t)timeouts, 32);
++    _owner->setProperty("AWDL_DATA_SPACE_NATIVE_WAKES", (uint64_t)nativeWakes, 32);
++    _owner->setProperty("AWDL_DATA_SPACE_CANCELLED", (uint64_t)aborted, 32);
++    _owner->setProperty("AWDL_DATA_ENQUEUE_ATTEMPTS", (uint64_t)_dataEnqueueAttempts + accepted + full + aborted, 32);
++    _owner->setProperty("AWDL_DATA_ENQUEUED", (uint64_t)_dataEnqueued + accepted, 32);
++    _owner->setProperty("AWDL_DATA_DROPPED", (uint64_t)_dataDropped + full + aborted, 32);
+     _owner->setProperty("AWDL_DATA_DROP_NOT_READY", (uint64_t)_dataDropNotReady, 32);
+     _owner->setProperty("AWDL_DATA_DROP_BAD_LENGTH", (uint64_t)_dataDropBadLength, 32);
+-    _owner->setProperty("AWDL_DATA_DROP_QUEUE_FULL", (uint64_t)_dataDropQueueFull, 32);
++    _owner->setProperty("AWDL_DATA_DROP_QUEUE_FULL", (uint64_t)_dataDropQueueFull + full, 32);
+     _owner->setProperty("AWDL_DATA_DROP_EXPIRED", (uint64_t)_dataDropExpired, 32);
+     _owner->setProperty("AWDL_DATA_DROP_INVALID_ENTRY", (uint64_t)_dataDropInvalidEntry, 32);
+     _owner->setProperty("AWDL_DATA_DROP_UNREADABLE", (uint64_t)_dataDropUnreadable, 32);
+@@ -1292,8 +1433,8 @@
+     _owner->setProperty("AWDL_DATA_MULTICAST_PEER_WINDOW", (uint64_t)_dataMulticastPeerWindow, 32);
+     _owner->setProperty("AWDL_DATA_MULTICAST_FALLBACK_WINDOW", (uint64_t)_dataMulticastFallbackWindow, 32);
+     _owner->setProperty("AWDL_DATA_QUEUE_CAPACITY", (uint64_t)dataQueueCapacity, 32);
+-    _owner->setProperty("AWDL_DATA_QUEUE_HIGH_WATER", (uint64_t)_queueHighWater, 32);
+-    _owner->setProperty("AWDL_QUEUE_DEPTH", (uint64_t)_queueCount, 32);
++    _owner->setProperty("AWDL_DATA_QUEUE_HIGH_WATER", (uint64_t)highWater, 32);
++    _owner->setProperty("AWDL_QUEUE_DEPTH", (uint64_t)outstanding, 32);
+     _owner->setProperty("AWDL_BLOCKED_WINDOWS", (uint64_t)_blockedWindows, 32);
+     _owner->setProperty("AWDL_WINDOW_SKIPS", (uint64_t)_windowSkips, 32);
+     _owner->setProperty("AWDL_DISCOVERY_CHANNEL", (uint64_t)_discoveryChannel, 32);
+@@ -1436,6 +1577,11 @@
+         _nextSocialSweepUS = 0;
+     }
+ 
++    IOLockLock(_inputLock);
++    _inputReady = true;
++    IOLockUnlock(_inputLock);
++    collectFilterData();
++    now = nowUS();
+     auto window = RTW88AWDL::window(_clock, _action.sequence, now);
+ 
+     /* Every non-null advertised EAW is a receive promise, including before
+--- a/Feixiao/src/kext/AirportRTW88AWDL.cpp
++++ b/Feixiao/src/kext/AirportRTW88AWDL.cpp
+@@ -68,6 +68,7 @@
+     if (attachResult != 0 || !ref) return false;
+ 
+     _awdlOutputFilter = ref;
++    _awdlManager->setFilterAttached(true);
+     _awdlOutputFilterAttached = true;
+     setProperty("AWDL_OUTPUT_PULL_MODE", "kpi-interface-filter");
+     setProperty("AWDL_OUTPUT_FILTER_BSD", bsdName);
+@@ -80,13 +81,14 @@
+     interface_filter_t ref = static_cast<interface_filter_t>(_awdlOutputFilter);
+     _awdlOutputFilterAttached = false;
+     _awdlOutputFilter = nullptr;
++    if (_awdlManager) _awdlManager->setFilterAttached(false);
+     iflt_detach(ref);
+ }
+ 
+ errno_t AirportRTW88::handleAWDLOutput(ifnet_t interface, protocol_family_t protocol, mbuf_t m)
+ {
+     if (!m || !interface || __atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE) ||
+-        !_awdlManager || !_awdlManager->scheduleReady()) return 0;
++        !_awdlManager || !_awdlManager->filterReady()) return 0;
+ 
+     __atomic_add_fetch(&_awdlOutputFilterSeen, 1U, __ATOMIC_RELAXED);
+     const size_t len = mbuf_pkthdr_len(m);
+@@ -103,7 +105,7 @@
+         mbuf_outbound_finalize(m, (uint32_t)protocol, hdrLen);
+     bpf_tap_out(interface, DLT_EN10MB, m, nullptr, 0);
+     __atomic_store_n(&_awdlOutputFilterProtocol, (uint32_t)protocol, __ATOMIC_RELAXED);
+-    const int error = _awdlManager->tryEnqueueData(m);
++    const int error = _awdlManager->enqueueFilterData(m);
+     if (error) {
+         __atomic_add_fetch(&_awdlOutputFilterDropped, 1U, __ATOMIC_RELAXED);
+         return error; // ordinary filter errors leave the chain for DLIL to free
+--- a/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
++++ b/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
+@@ -6,6 +6,10 @@
+ #include <cassert>
+ #include <vector>
+ #include <map>
++#include <mutex>
++#include <condition_variable>
++#include <functional>
++#include <chrono>
+ #include <string>
+ #include "RTW88AWDLProtocol.hpp"
+ using UInt=unsigned;using IOReturn=int;
+@@ -35,6 +39,7 @@
+ };
+ struct IOWorkLoop {
+  using Action=IOReturn(*)(OSObject*,void*,void*,void*,void*);
++ bool gated=false,worker=false; bool inGate() const{return gated;} bool onThread() const{return worker;}
+  int attached=0;
+  void retain(){}
+  void release(){}
+@@ -42,13 +47,43 @@
+  void removeEventSource(IOTimerEventSource*){--attached;}
+  IOReturn runAction(Action a,OSObject*o,void*p){return a(o,p,nullptr,nullptr,nullptr);}
+ };
+-struct IO80211VirtualInterface{};
++struct IO80211VirtualInterface{ unsigned signals=0; void signalOutputThread(){++signals;} };
+ struct Packet {std::vector<uint8_t> bytes;};using mbuf_t=Packet*;
+ inline size_t mbuf_pkthdr_len(mbuf_t p){return p->bytes.size();}
+ inline int mbuf_copydata(mbuf_t p,size_t o,size_t n,void*out){if(o+n>p->bytes.size())return 1;memcpy(out,p->bytes.data()+o,n);return 0;}
+ inline void mbuf_freem(mbuf_t p){assert(p);--mbufs;delete p;}
+ inline uint64_t testNow=10000000;
+ inline uint64_t mach_absolute_time(){return testNow*1000;}
++struct IOLock { std::mutex mutex; std::condition_variable cv; uint64_t generation=0; };
++inline IOLock *IOLockAlloc(){return new IOLock;}
++inline void IOLockFree(IOLock *l){delete l;}
++inline void IOLockLock(IOLock *l){l->mutex.lock();}
++inline void IOLockUnlock(IOLock *l){l->mutex.unlock();}
++constexpr int THREAD_AWAKENED=0,THREAD_TIMED_OUT=1,THREAD_ABORTSAFE=2;
++constexpr uint64_t kMillisecondScale=1000000;
++inline void clock_interval_to_deadline(unsigned t,uint64_t scale,uint64_t *out){*out=mach_absolute_time()+t*scale;}
++inline std::function<void()> waitStep;
++inline void IOLockWakeup(IOLock *l,void *,bool one){
++ ++l->generation;
++ if(one) l->cv.notify_one(); else l->cv.notify_all();
++}
++inline int IOLockSleepDeadline(IOLock *l,void *,uint64_t deadline,int){
++ std::unique_lock<std::mutex> held(l->mutex,std::adopt_lock);
++ auto generation=l->generation;
++ bool woke=false;
++ if(waitStep){
++  while(l->generation==generation && mach_absolute_time()<deadline){
++   held.unlock();waitStep();held.lock();
++  }
++  woke=l->generation!=generation;
++ } else {
++  auto limit=std::chrono::steady_clock::now()+std::chrono::nanoseconds(deadline-mach_absolute_time());
++  woke=l->cv.wait_until(held,limit,[&]{return l->generation!=generation;});
++ }
++ held.release();
++ return woke ? THREAD_AWAKENED : THREAD_TIMED_OUT;
++}
++
+ inline void absolutetime_to_nanoseconds(uint64_t t,uint64_t*out){*out=t;}
+ 
+ struct RTW88IEEE80211{
+--- a/Feixiao/tests/test_v214_awdl_output_ownership.py
++++ b/Feixiao/tests/test_v214_awdl_output_ownership.py
+@@ -22,8 +22,8 @@
+ void mbuf_outbound_finalize(mbuf_t p,uint32_t,size_t n){assert(n==14);p->finalized=true;++finalized;}
+ constexpr int DLT_EN10MB=1;
+ void bpf_tap_out(ifnet_t iface,int dlt,mbuf_t p,void*h,size_t n){assert(iface&&dlt==DLT_EN10MB&&p->finalized&&!h&&!n);++tapped;}
+-struct Manager{bool ready=true,full=false;int queued=0;bool scheduleReady(){return ready;}
+- int tryEnqueueData(mbuf_t p){assert(p->finalized);if(full)return ENOBUFS;++queued;mbuf_freem(p);return 0;}};
++struct Manager{bool ready=true,full=false;int queued=0;bool filterReady(){return ready;}
++ int enqueueFilterData(mbuf_t p){assert(p->finalized);if(full)return ENOBUFS;++queued;mbuf_freem(p);return 0;}};
+ struct AirportRTW88{int _shutdown=0;Manager *_awdlManager=nullptr;unsigned _awdlOutputFilterSeen=0,_awdlOutputFilterDropped=0,_awdlOutputFilterCaptured=0,_awdlOutputFilterProtocol=0;
+  void setProperty(const char*,uint64_t,unsigned){}
+  errno_t handleAWDLOutput(ifnet_t,protocol_family_t,mbuf_t);

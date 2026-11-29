@@ -218,7 +218,7 @@ static int check_scan_result(void)
 /* Only the queue decision is run here. The mbuf callbacks count ownership
  * transfers, and the checked-in release tests cover the TX path. */
 struct test_entry { void *packet; u64 queuedUS; };
-static unsigned _dataDropped, _dataDropExpired, _dataDropInvalidEntry, _dataDropUnreadable;
+static unsigned discarded, _dataDropped, _dataDropExpired, _dataDropInvalidEntry, _dataDropUnreadable;
 static unsigned reads, frees;
 static bool copy_fails;
 #define mbuf_freem(packet) (++frees)
@@ -242,7 +242,7 @@ static int check_awdl_accounting(void)
     CHECK(!accepted(entry, 101) && _dataDropUnreadable == 1 && reads == 2);
     entry.packet = NULL;
     CHECK(!accepted(entry, 101) && _dataDropInvalidEntry == 2 && reads == 2);
-    CHECK(_dataDropped == 4 && frees == 3);
+    CHECK(_dataDropped == 4 && discarded == 4 && frees == 3);
     return 0;
 }
 static struct rtw_tx_pkt_info request_report(struct sk_buff *packet)

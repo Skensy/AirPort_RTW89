@@ -25,6 +25,22 @@ USB versions of these cards are not supported.
 
 ### RTL8822CE on macOS Tahoe
 
+Build 2.0.2d18 wakes blocked BSD output producers when eight AWDL queue slots
+become available. It also signals the active IO80211 virtual output thread.
+The interface filter and radio scheduler share a 512-packet limit. A producer
+outside the radio work loop can wait up to 250 ms with the input lock released.
+The radio work loop always uses nonblocking admission. Detaching the filter or
+suspending the radio cancels outstanding waits.
+
+On a physical d17 transfer, a 32 MiB file reached an iPhone over AWDL at
+1.98 MB/s and the filter recorded 122,171 queue-full rejections. In a host test
+with an eager sender and the production scheduler, d17 rejected 185,824 attempts
+and d18 rejected zero. Both submitted 8,192 frames in 6.133 simulated seconds.
+The d18 host run recorded 841 wake batches. For a physical comparison, measure
+the increment of `AWDL_DATA_DROP_QUEUE_FULL`, `AWDL_DATA_SPACE_WAITS`,
+`AWDL_DATA_SPACE_WAKES`, `AWDL_DATA_SPACE_NATIVE_WAKES` and
+`AWDL_DATA_SPACE_TIMEOUTS` over a completed transfer.
+
 Build 2.0.2d17 increases the AWDL transmit queue from 128 to 512 packets.
 The output filter transfers the original packet to the queue and returns
 `ENOBUFS` on saturation. The scheduler can refill the radio after 2 ms
@@ -120,12 +136,12 @@ On macOS with the Xcode x86_64 toolchain, run `make rtl8822ce` or `make`.
 It prepares the source, runs the radio and bridge regression tests, builds
 both kexts, checks their pinned executable hashes and verifies the bridge
 binding. Use `make rtl8822ce-source` to inspect the patched source in
-`build/rtl8822ce-2.0.2d17/source/AirPort_RTW88`.
+`build/rtl8822ce-2.0.2d18/source/AirPort_RTW88`.
 
-| Build output under `build/rtl8822ce-2.0.2d17/` | SHA-256 of the Mach-O executable |
+| Build output under `build/rtl8822ce-2.0.2d18/` | SHA-256 of the Mach-O executable |
 | --- | --- |
-| `AirPort_RTW88-2.0.2d17.zip` | `199f886cae4ab5dbab568cd587821b506abaef55a5e0e1b2071cd913042ea26f` |
-| `OwlyAirLinkBridge-rtl8822ce-2.0.2d17.zip` | `dcde0edeeef60db51adde266b7cdfa02d2851556a663c695813a49c884b9fe8b` |
+| `AirPort_RTW88-2.0.2d18.zip` | `c4e2773807682bd52c925c3984853f54bb53c50294ac1b5e270410992478eb02` |
+| `OwlyAirLinkBridge-rtl8822ce-2.0.2d18.zip` | `6e20da9ca24d6e1a8cadc778db7cece777e56f497014d944f3392c474f372e5e` |
 
 The working OpenCore configuration loads the bridge after Lilu and the driver
 after IO80211FamilyLegacy. The corresponding EFI directory names are

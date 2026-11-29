@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 #include "stubs.hpp"
 #include <cstdio>
+#include <thread>
 #define private public
 #include "RTW88AWDLManager.hpp"
 #undef private
@@ -137,5 +138,108 @@ int main(int argc, char **argv)
         link.manager.suspendForPowerTransition();
         assert(!link.manager._queueCount && !mbufs);
     }
+    {
+        Link link;
+        constexpr unsigned target = 8192;
+        unsigned rejects = 0, consecutive = 0;
+        auto &manager = link.manager;
+#if HAS_SPACE_WAKE
+        manager.setFilterAttached(true);
+        waitStep = [&]{ link.advance(); };
+#endif
+        manager.tick();
+        const uint64_t start = testNow;
+        while (link.admitted.size() < target && testNow - start < 30000000) {
+            const unsigned id = unsigned(link.admitted.size()) + 1;
+            mbuf_t m = packet(id);
+#if HAS_SPACE_WAKE
+            int error = manager.enqueueFilterData(m);
+#else
+            int error = manager.tryEnqueueData(m);
+#endif
+            if (!error) {
+                link.admitted.push_back(id);
+                consecutive = 0;
+            } else {
+                assert(error == ENOBUFS);
+                mbuf_freem(m);
+                ++rejects;
+                if (++consecutive == 32) {
+                    link.advance();
+                    consecutive = 0;
+                }
+            }
+        }
+        while (transmitted.size() < target && testNow - start < 30000000) link.advance();
+        link.verifyDelivery();
+        assert(link.radio.data == target);
+        printf("eager submitted=%u rejects=%u simulated_ms=%llu",target,rejects,
+               (unsigned long long)((testNow-start)/1000));
+#if HAS_SPACE_WAKE
+        // d17 submits the same saturated workload in 6133 simulated ms.
+        // Allow one 4 ms radio timer quantum across toolchains.
+        assert(testNow-start <= 6137000);
+        assert(!rejects && manager._waits && manager._wakeBatches && !manager._waitTimeouts);
+        assert(link.vif.signals == manager._nativeWakes && link.vif.signals);
+        assert(!manager._outstanding && !manager._incomingCount);
+        printf(" sleeps=%u wake_batches=%u native_wakes=%u",manager._waits,
+               manager._wakeBatches,manager._nativeWakes);
+        waitStep = {};
+#endif
+        printf("\n");
+    }
+#if HAS_SPACE_WAKE
+    {
+        Link link;
+        auto &m = link.manager;
+        m.setFilterAttached(true);
+        m.tick();
+        for (unsigned id = 1; id <= 192; ++id) {
+            auto *frame = packet(id);
+            const int error = (id % 5 == 0) ? m.tryEnqueueData(frame) : m.enqueueFilterData(frame);
+            assert(!error);
+            link.admitted.push_back(id);
+        }
+        for (unsigned ms = 0; m._outstanding && ms < 2000; ++ms) link.advance();
+        link.verifyDelivery();
+        assert(!m._outstanding);
+    }
+    {
+        Link link;
+        auto &m=link.manager;
+        m.setFilterAttached(true);
+        m.tick();
+        link.offer(512);
+        auto *extra=packet(513);
+        link.loop.gated=true;
+        assert(m.enqueueFilterData(extra)==ENOBUFS && !m._waits);
+        link.loop.gated=false;
+        link.loop.worker=true;
+        assert(m.enqueueFilterData(extra)==ENOBUFS && !m._waits);
+        link.loop.worker=false;
+        waitStep=[&]{testNow+=1000;};
+        assert(m.enqueueFilterData(extra)==ENOBUFS && m._waitTimeouts==1 && !m._waiters);
+        waitStep=[&]{m.setFilterAttached(false);m.setFilterAttached(true);};
+        assert(m.enqueueFilterData(extra)==ENETDOWN && !m._waiters);
+        // Real OS threads wait on the condition while teardown owns the radio gate.
+        waitStep={};
+        auto *other=packet(514);
+        int a=0,b=0;
+        std::thread t1([&]{a=m.enqueueFilterData(extra);});
+        std::thread t2([&]{b=m.enqueueFilterData(other);});
+        const auto limit=std::chrono::steady_clock::now()+std::chrono::milliseconds(150);
+        bool waiting=false;
+        do {
+            IOLockLock(m._inputLock);waiting=m._waiters==2;IOLockUnlock(m._inputLock);
+            std::this_thread::yield();
+        } while(!waiting && std::chrono::steady_clock::now()<limit);
+        assert(waiting);
+        m.suspendForPowerTransition();
+        t1.join();t2.join();
+        assert(a==ENETDOWN && b==ENETDOWN && !m._outstanding && !m._waiters);
+        mbuf_freem(extra);mbuf_freem(other);
+        printf("PASS timeout, reentrant producer, detach/reattach and concurrent suspend wakeups\n");
+    }
+#endif
     assert(!allocations && !mbufs);
 }

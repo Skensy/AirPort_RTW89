@@ -31,11 +31,12 @@ with tempfile.TemporaryDirectory(prefix='awdl-queue-') as tmp:
         code = re.sub(r'^#include <[^\n]+>\n', '', code, flags=re.M)
         code = code.replace('#include "RTW88IEEE80211.hpp"', '')
         (testdir / name).write_text('#include "stubs.hpp"\n' + code)
+    space_wake = 'enqueueFilterData(mbuf_t' in (source/'src/kext/RTW88AWDLManager.hpp').read_text()
     executable = testdir / 'queue-test'
     sdk = subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()
     subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsanitize=address,undefined',
                     '-isysroot', sdk, '-isystem', sdk + '/usr/include/c++/v1',
-                    '-I', str(testdir), '-I', str(source / 'src/kext'),
+                    '-DHAS_SPACE_WAKE=' + str(int(space_wake)), '-I', str(testdir), '-I', str(source / 'src/kext'),
                     str(testdir / 'RTW88AWDLManager.cpp'),
                     str(Path(__file__).with_suffix('.cpp')), '-o', str(executable)], check=True)
     subprocess.run([str(executable), *sys.argv[2:]], check=True)
