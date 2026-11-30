@@ -31,8 +31,16 @@ still needs 16 fresh firmware ACKs and a stronger peer RSSI (-50, -47 and
 -44 dBm). A missed ACK at an HT tier steps the flow back to 54 Mbps without
 the one-second 6 Mbps cooldown, and is counted in `AWDL_TX_STATUS_HT_NOACK`.
 Legacy no-ACK handling is unchanged. Host tests cover the descriptors, the
-promotion, the RSSI caps and the step-down. On-device AirDrop measurements
-are pending.
+promotion, the RSSI caps and the step-down.
+
+On the same RTL8822CE and iPhone, an 817 MB AirDrop upload with d20 sent
+about 584,000 AWDL data frames. Over the last 159.7 s of the transfer the
+driver submitted 413,524 frames, 2,589 per second, about 3.9 MB/s at the
+observed ~1,400 bytes per frame (d19: about 1,560 frames per second,
+2.17 MB/s median). MCS15 carried 87% of all frames. The driver recorded
+zero HT and zero legacy no-ACK reports, so the flow never stepped down from
+an HT tier. These rates come from driver counters sampled every 2 s, not from
+the sharing UI, and the transfer start was not captured.
 
 Build 2.0.2d19 batches up to four PCI transmit descriptors per notification
 during fast AWDL unicast. Discovery and low-rate frames trigger an immediate
