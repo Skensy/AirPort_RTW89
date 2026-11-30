@@ -36,7 +36,16 @@ On a physical d17 transfer, a 32 MiB file reached an iPhone over AWDL at
 1.98 MB/s and the filter recorded 122,171 queue-full rejections. In a host test
 with an eager sender and the production scheduler, d17 rejected 185,824 attempts
 and d18 rejected zero. Both submitted 8,192 frames in 6.133 simulated seconds.
-The d18 host run recorded 841 wake batches. For a physical comparison, measure
+The d18 host run recorded 841 wake batches.
+
+On the same Mac and iPhone, three subsequent 32 MiB AirDrop transfers with d18
+completed at 1.43, 2.12 and 2.35 MB/s (median 2.12 MB/s), measured from the
+first HTTP/3 upload write to the first response. The 512-slot queue reached
+capacity and recorded zero queue-full rejections across all three transfers.
+IO80211 received 3,306 space notifications. One wait timed out during the
+second transfer, and the filter accepted every packet it saw.
+
+For a physical comparison, measure
 the increment of `AWDL_DATA_DROP_QUEUE_FULL`, `AWDL_DATA_SPACE_WAITS`,
 `AWDL_DATA_SPACE_WAKES`, `AWDL_DATA_SPACE_NATIVE_WAKES` and
 `AWDL_DATA_SPACE_TIMEOUTS` over a completed transfer.
