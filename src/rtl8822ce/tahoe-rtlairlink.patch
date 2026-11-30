@@ -1,0 +1,412 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d18 — RTL8822CE AWDL transmit-space wakeup</string>
++	<string>AirPort_RTW88 2.0.2d19 — RTL8822CE AWDL batched TX and QoS RX</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d18</string>
++	<string>2.0.2d19</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d18</string>
++	<string>2.0.2d19</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/compat/net/mac80211.h
++++ b/Feixiao/src/compat/net/mac80211.h
+@@ -160,15 +160,19 @@
+     return ((le16_to_cpu(fc) & (0x000c | 0x0080)) == (IEEE80211_FTYPE_DATA | 0x0080));
+ }
+ 
++/* QoS Control precedes HT Control, also on four-address data. */
++static inline u16 ieee80211_qos_offset(__le16 fc)
++{
++    const u16 ds = IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS;
++    return (le16_to_cpu(fc) & ds) == ds ? 30 : 24;
++}
++
+ static inline u16 ieee80211_get_hdrlen_from_skb(const struct sk_buff *skb)
+ {
+     const struct ieee80211_hdr *hdr = (const struct ieee80211_hdr *)skb->data;
+     u16 fc = le16_to_cpu(hdr->frame_control);
+-    bool has_a4 = (fc & (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS)) ==
+-                  (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS);
+     bool is_qos = (fc & 0x0080) && ((fc & 0x000c) == IEEE80211_FTYPE_DATA);
+-    u16 len = 24;
+-    if (has_a4) len += 6;
++    u16 len = ieee80211_qos_offset(hdr->frame_control);
+     if (is_qos)  len += 2;
+     /* QoS data with the Order bit carries a 4-byte HT Control field (+HTC).
+      * VHT peers that see IEEE80211_VHT_CAP_HTC_VHT in our capabilities use it,
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d18-awdl-flow");
++    setProperty("DriverBuild", "2.0.2d19-awdl-batch");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1895,7 +1895,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d18)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d19)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/RTW88AWDLManager.cpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.cpp
+@@ -1128,6 +1128,13 @@
+     if (!count) return;
+     unsigned submitted = 0;
+     unsigned discarded = 0;
++    unsigned pendingKick = 0;
++    auto kickPending = [&]() {
++        if (!pendingKick) return;
++        _backend->kickAWDLData();
++        ++_dataTxKicks;
++        pendingKick = 0;
++    };
+     bool retainedPrefix = false;
+     bool fastUnicast = false;
+     bool paced = false;
+@@ -1154,6 +1161,7 @@
+         const bool invalid = !entry.packet || now < entry.queuedUS;
+         const bool expired = !invalid && now - entry.queuedUS > 1200000ULL;
+         if (invalid || expired || mbuf_copydata(entry.packet, 0, 6, destination) != 0) {
++            kickPending();
+             ++discarded;
+             if (invalid)
+                 ++_dataDropInvalidEntry;
+@@ -1233,6 +1241,10 @@
+                 ++_dataTxAttempts;
+                 if (_backend->txAWDLDataFrame(entry.packet, mbps, window.channel,
+                                               generation)) {
++                    ++pendingKick;
++                    // Sparse, discovery and fallback frames leave immediately.
++                    // A fast burst shares up to four descriptors per PCI kick.
++                    if (multicast || mbps < 36 || pendingKick == 4) kickPending();
+                     _dataTxBusyUntilUS = finishUS;
+                     if (!multicast && mbps >= 36) fastUnicast = true;
+                     if (cachedSignal) ++_dataTxCachedSignal;
+@@ -1251,7 +1263,11 @@
+                     const uint64_t hold = now + dwell;
+                     if (hold > _awdlHoldUntilUS) _awdlHoldUntilUS = hold;
+                     ++_activeEAWTxHolds;
+-                } else { ++_dataDropped; ++_dataTxHwFailed; }
++                } else {
++                    kickPending();
++                    ++_dataDropped;
++                    ++_dataTxHwFailed;
++                }
+                 ++submitted;
+                 continue;
+             }
+@@ -1269,10 +1285,12 @@
+             }
+         }
+ 
++        kickPending();
+         retainedPrefix = true;
+         _pending[(_queueHead + _queueCount) % dataQueueCapacity] = entry;
+         ++_queueCount;
+     }
++    kickPending();
+     releaseDataSlots(submitted + discarded);
+     if (submitted > 1) ++_dataTxBurstTicks;
+     // Refill before the four-millisecond airtime budget drains. tick()
+@@ -1359,6 +1377,7 @@
+     _owner->setProperty("AWDL_SYNC_UPDATES", (uint64_t)_syncUpdates, 32);
+     _owner->setProperty("AWDL_DATA_TX", (uint64_t)_dataTx, 32);
+     _owner->setProperty("AWDL_DATA_TX_ATTEMPTS", (uint64_t)_dataTxAttempts, 32);
++    _owner->setProperty("AWDL_DATA_TX_KICKS", (uint64_t)_dataTxKicks, 32);
+     _owner->setProperty("AWDL_DATA_TX_HW_FAILED", (uint64_t)_dataTxHwFailed, 32);
+     if (_backend) {
+         _owner->setProperty("AWDL_RX_HW_PORT", (uint64_t)(uint32_t)_backend->awdlRXPort(), 32);
+--- a/Feixiao/src/kext/RTW88AWDLManager.hpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.hpp
+@@ -194,6 +194,7 @@
+     uint16_t _actionSequence = 0;
+     uint32_t _actionTx = 0, _psfTx = 0, _mifTx = 0, _actionRx = 0, _dataTx = 0, _dataDropped = 0, _syncUpdates = 0;
+     uint32_t _dataEnqueueAttempts = 0, _dataEnqueued = 0;
++    uint32_t _dataTxKicks = 0;
+     uint32_t _dataTxAttempts = 0, _dataTxHwFailed = 0;
+     static constexpr unsigned maxTxBurst = 8;
+     uint32_t _dataTxPacedDefers = 0, _dataTxBurstTicks = 0;
+--- a/Feixiao/src/kext/RTW88AWDLProtocol.hpp
++++ b/Feixiao/src/kext/RTW88AWDLProtocol.hpp
+@@ -13,11 +13,36 @@
+ constexpr unsigned MaxFrame = 4096;
+ // Decode an MSDU independently of the 802.11/QoS envelope. A-MSDU carries
+ // one such envelope per subframe, preceded by DA, SA and a big-endian length.
+-inline bool dataPayload(const uint8_t *p, size_t n, uint16_t &etherType) {
+-    static const uint8_t snap[8] = {0xaa,0xaa,3,0,0x17,0xf2,8,0};
+-    if (!p || n < 16 || memcmp(p, snap, sizeof(snap)) ||
+-        p[8] != 3 || p[9] != 4) return false;
+-    etherType = uint16_t(p[14]) << 8 | p[15];
++struct DataPayload {
++    const uint8_t *bytes;
++    size_t length;
++    uint16_t etherType;
++};
++
++inline bool dataPayload(const uint8_t *p, size_t n, bool qos, DataPayload &out) {
++    static const uint8_t snap[] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0};
++    static const uint8_t lengthHeader[] = {0xaa, 0xaa, 3, 0, 0, 0};
++    if (!p || n < 16) return false;
++    const bool wrapped = qos && !memcmp(p, lengthHeader, sizeof(lengthHeader));
++    if (wrapped) {
++        const size_t inner = (size_t(p[6]) << 8) | p[7];
++        if (inner != n - 8 || inner < 16) return false;
++        p += 8;
++        n = inner;
++    }
++    if (memcmp(p, snap, sizeof(snap)) || p[8] != 3 || (p[9] != 4 && p[9] != 0))
++        return false;
++    const uint16_t type = (uint16_t(p[14]) << 8) | p[15];
++    size_t length = n - 16;
++    if (wrapped || p[9] == 0) {
++        const uint8_t *ip = p + 16;
++        if (type != 0x86dd || p[12] || p[13] || length < 40 || (ip[0] >> 4) != 6)
++            return false;
++        const size_t ipLength = 40 + ((size_t(ip[4]) << 8) | ip[5]);
++        if (ipLength == 40 || ipLength > length || length - ipLength > 3) return false;
++        while (length > ipLength) if (ip[--length]) return false;
++    }
++    out = {p + 16, length, type};
+     return true;
+ }
+ template <typename Deliver>
+@@ -31,11 +56,11 @@
+             if (n - offset < 14) return false;
+             const uint8_t *sub = p + offset;
+             const size_t length = size_t(sub[12]) << 8 | sub[13];
+-            uint16_t type = 0;
++            DataPayload payload;
+             if (length > n - offset - 14 ||
+-                !dataPayload(sub + 14, length, type)) return false;
++                !dataPayload(sub + 14, length, true, payload)) return false;
+             if (pass && ((sub[0] & 1) || !memcmp(sub, local, 6)))
+-                deliver(sub, sub + 6, type, sub + 30, length - 16);
++                deliver(sub, sub + 6, payload.etherType, payload.bytes, payload.length);
+             offset += 14 + length;
+             if (offset == n) break;
+             const size_t padding = (4 - ((14 + length) & 3)) & 3;
+--- a/Feixiao/src/kext/RTW88IEEE80211.cpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.cpp
+@@ -29,8 +29,8 @@
+ int  rtw_core_start(struct rtw_dev *rtwdev);
+ void rtw_core_stop(struct rtw_dev *rtwdev);
+ int rtw88_awdl_rx_port(struct ieee80211_hw *hw, const uint8_t *mac, int *owned_port);
+-void rtw_tx(struct rtw_dev *rtwdev, struct ieee80211_tx_control *control,
+-            struct sk_buff *skb);
++int rtw88_awdl_queue_skb(struct rtw_dev *rtwdev, struct sk_buff *skb);
++void rtw88_awdl_kick_tx(struct rtw_dev *rtwdev);
+ u32 rtw88_tx_report_pending(struct rtw_dev *rtwdev);
+ void rtw88_macos_rx_crc(struct rtw_dev *rtwdev, bool reset, u32 *out);
+ void rtw88_tx_report_diag_snapshot(struct rtw_dev *rtwdev,
+@@ -1783,7 +1783,7 @@
+     if (ieee80211_is_data_qos(hdr->frame_control)) {
+         uint16_t hdrlen = ieee80211_get_hdrlen_from_skb(skb);
+         if (skb->len >= hdrlen) {
+-            uint8_t tid = (uint8_t)(skb->data[hdrlen - 2] & 0x0f);
++            uint8_t tid = (uint8_t)(skb->data[ieee80211_qos_offset(hdr->frame_control)] & 0x0f);
+             if (tid < kRxBaNumTid && _rxBa[tid] && _rxBa[tid]->active) {
+                 uint16_t sn = (uint16_t)
+                     ((le16_to_cpu(hdr->seq_ctrl) & 0xFFF0) >> 4);
+@@ -1806,7 +1806,7 @@
+ 
+     bool amsdu = false;
+     if (ieee80211_is_data_qos(hdr->frame_control))
+-        amsdu = (skb->data[hdrlen - 2] & 0x80) != 0;  /* QoS-ctl A-MSDU bit */
++        amsdu = (skb->data[ieee80211_qos_offset(hdr->frame_control)] & 0x80) != 0;  /* QoS-ctl A-MSDU bit */
+ 
+     if (amsdu) {
+         /* QoS A-MSDU: header [+ CCMP IV] then a chain of subframes.  rtw88
+@@ -4034,7 +4034,7 @@
+ bool RTW88IEEE80211::txAWDLDataFrame(mbuf_t m, uint8_t mbps, uint16_t channel,
+                                      uint32_t generation)
+ {
+-    if (!m || !_powered || !_awdlReceiveMode ||
++    if (!m || !_rtwdev || !_powered || !_awdlReceiveMode ||
+         (_state != RTW88_STATE_IDLE && _state != RTW88_STATE_CONNECTED) ||
+         !_hw || !_hw->ops || !_hw->ops->tx || !_vif ||
+         !_hw->conf.chandef.chan || !channel || channel != _awdlChannel ||
+@@ -4116,9 +4116,7 @@
+     }
+     if (multicast) {
+         info->flags |= IEEE80211_TX_CTL_NO_ACK;
+-        __atomic_add_fetch(&_awdlTxMulticastSubmitted, 1U, __ATOMIC_RELAXED);
+     } else {
+-        __atomic_add_fetch(&_awdlTxUnicastSubmitted, 1U, __ATOMIC_RELAXED);
+         bool request = true;
+         if (_awdlRateLock) {
+             IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
+@@ -4129,7 +4127,6 @@
+         }
+         if (request) {
+             info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+-            __atomic_add_fetch(&_awdlTxStatusRequested, 1U, __ATOMIC_RELAXED);
+         }
+     }
+     info->band = (_hw->conf.chandef.chan &&
+@@ -4138,10 +4135,21 @@
+     info->control.vif = _vif;
+     info->control.sta = nullptr;
+ 
+-    struct ieee80211_tx_control ctrl = { .sta = nullptr };
+-    _hw->ops->tx(_hw, &ctrl, skb);
++    const bool requested = (info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) != 0;
++    const int error = rtw88_awdl_queue_skb(_rtwdev, skb);
+     mbuf_freem(m);
++    if (error) return false;
++    if (multicast)
++        __atomic_add_fetch(&_awdlTxMulticastSubmitted, 1U, __ATOMIC_RELAXED);
++    else
++        __atomic_add_fetch(&_awdlTxUnicastSubmitted, 1U, __ATOMIC_RELAXED);
++    if (requested) __atomic_add_fetch(&_awdlTxStatusRequested, 1U, __ATOMIC_RELAXED);
+     return true;
++}
++
++void RTW88IEEE80211::kickAWDLData()
++{
++    rtw88_awdl_kick_tx(_rtwdev);
+ }
+ 
+ /* Detect the AWDL data envelope before applying infrastructure association
+@@ -4202,24 +4210,17 @@
+         kfree_skb(skb);
+         return true;
+     }
+-    /* SNAP AA AA 03 00 17 F2 08 00 */
+-    if (p[0] != 0xaa || p[1] != 0xaa || p[2] != 0x03 ||
+-        p[3] != 0x00 || p[4] != 0x17 || p[5] != 0xf2 ||
+-        p[6] != 0x08 || p[7] != 0x00)
+-        return false;
+-    p += 8;
+-
+-    if (p[0] != 0x03 || p[1] != 0x04) /* LE 0x0403 */
+-        return false;
+-    uint16_t ethertype = (uint16_t)((p[6] << 8) | p[7]);
+-    p += 8;
+-    uint32_t paylen = (uint32_t)(skb->data + skb->len - p);
++    RTW88AWDL::DataPayload payload;
++    if (!RTW88AWDL::dataPayload(p, skb->len - hdrlen, (fc & 0x0080) != 0, payload)) {
++        kfree_skb(skb);
++        return true;
++    }
+ 
+     // Promiscuous reception also hears other AWDL peers' unicast traffic.
+     // Consume that envelope without injecting it into this host's awdl0.
+     if (((hdr->addr1[0] & 1) || memcmp(hdr->addr1, _awdlAddress, 6) == 0) &&
+         !awdlDuplicate(skb))
+-        deliverAWDLEthernet(hdr->addr1, hdr->addr2, ethertype, p, paylen);
++        deliverAWDLEthernet(hdr->addr1, hdr->addr2, payload.etherType, payload.bytes, (uint32_t)payload.length);
+     kfree_skb(skb);
+     return true;
+ }
+--- a/Feixiao/src/kext/RTW88IEEE80211.hpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.hpp
+@@ -185,6 +185,7 @@
+     UInt32    outputPacket(mbuf_t m);
+     bool      txRawManagementFrame(const uint8_t *frame, uint32_t len);
+     /* Native AWDL Ethernet -> 802.11 direct data encapsulation. Consumes m. */
++    void      kickAWDLData();
+     bool      txAWDLDataFrame(mbuf_t m, uint8_t mbps, uint16_t channel, uint32_t generation);
+     /* Realtek firmware TX-report accounting for AWDL unicast.  AirportItlwm
+      * only exposes the IO80211 control-plane scaffolding; rtw88 itself owns
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d18", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d19", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
++++ b/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
+@@ -132,8 +132,15 @@
+   for(unsigned i=0;i<n;++i)
+    assert(rateFlow.complete(lastDst,true,lastRate,lastRateChannel,lastGeneration,testNow));
+  }
++ unsigned queuedDescriptors=0, txKicks=0, maxBatch=0;
++ void kickAWDLData(){
++  assert(queuedDescriptors && queuedDescriptors<=4);
++  if (queuedDescriptors>maxBatch) maxBatch=queuedDescriptors;
++  ++txKicks; queuedDescriptors=0;
++ }
+  bool txAWDLDataFrame(mbuf_t p,uint8_t mbps,uint16_t ch,uint32_t gen){
+   assert(canTransmitAWDL());
++  ++queuedDescriptors;
+   ++data;
+   if(!(p->bytes[0]&1)){
+    const unsigned idx=RTW88AWDL::rateIndex(mbps);
+--- a/rtw88-stable/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/rtw88-stable/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -707,26 +707,42 @@
+ }
+ EXPORT_SYMBOL(rtw_tx_write_data_h2c_get);
+ 
+-void rtw_tx(struct rtw_dev *rtwdev,
+-	    struct ieee80211_tx_control *control,
+-	    struct sk_buff *skb)
++static int rtw_tx_submit(struct rtw_dev *rtwdev, struct ieee80211_sta *sta,
++                         struct sk_buff *skb)
+ {
+ 	struct rtw_tx_pkt_info pkt_info = {0};
+ 	int ret;
+ 
+-	rtw_tx_pkt_info_update(rtwdev, &pkt_info, control->sta, skb);
++	rtw_tx_pkt_info_update(rtwdev, &pkt_info, sta, skb);
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
+ 		rtw_err(rtwdev, "failed to write TX skb to HCI\n");
+-		goto out;
+-	}
+-
++		ieee80211_free_txskb(rtwdev->hw, skb);
++	}
++	return ret;
++}
++
++void rtw_tx(struct rtw_dev *rtwdev,
++	    struct ieee80211_tx_control *control, struct sk_buff *skb)
++{
++	if (!rtw_tx_submit(rtwdev, control->sta, skb))
++		rtw_hci_tx_kick_off(rtwdev);
++}
++
++/* Called only by the AWDL work-loop drain. Always consumes skb, including
++ * when the radio has stopped. A successful write must be kicked by the drain. */
++int rtw88_awdl_queue_skb(struct rtw_dev *rtwdev, struct sk_buff *skb)
++{
++	if (!test_bit(RTW_FLAG_RUNNING, rtwdev->flags)) {
++		ieee80211_free_txskb(rtwdev->hw, skb);
++		return -ENODEV;
++	}
++	return rtw_tx_submit(rtwdev, NULL, skb);
++}
++
++void rtw88_awdl_kick_tx(struct rtw_dev *rtwdev)
++{
+ 	rtw_hci_tx_kick_off(rtwdev);
+-
+-	return;
+-
+-out:
+-	ieee80211_free_txskb(rtwdev->hw, skb);
+ }
+ 
+ static void rtw_txq_check_agg(struct rtw_dev *rtwdev,

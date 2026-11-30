@@ -56,6 +56,14 @@ static void rtw_tx_report_tx_status(struct rtw_dev *dev, struct sk_buff *skb, bo
 #define spin_lock_irqsave(lock, flags) ((void)0)
 #define spin_unlock_irqrestore(lock, flags) ((void)0)
 #define mod_timer(timer, expires) ((void)0)
+static int tx_error;
+static unsigned int writes, kicks, rejected;
+#define rtw_tx_pkt_info_update(...) ((void)0)
+#define rtw_hci_tx_write(...) (++writes, tx_error)
+#define rtw_hci_tx_kick_off(...) (++kicks)
+#define ieee80211_free_txskb(...) (++rejected)
+#undef rtw_err
+#define rtw_err(...) ((void)0)
 #include "audited_functions.inc"
 
 /* Exercise the real PCI poll loop against completed descriptors. */
@@ -226,7 +234,9 @@ static bool copy_fails;
 static bool accepted(struct test_entry entry, u64 now)
 {
     do {
+#define kickPending() ((void)0) /* This fixture only exercises the discard path. */
 #include "audited_awdl.inc"
+#undef kickPending
         return true;
     } while (false);
     return false;
@@ -357,6 +367,33 @@ static int check_report_load(void)
 }
 int main(void)
 {
+    struct sk_buff skb = {0};
+    struct ieee80211_tx_control ctl = {0};
+    CHECK(rtw88_awdl_queue_skb(&device, &skb) == -ENODEV && rejected == 1 && !writes);
+    set_bit(RTW_FLAG_RUNNING, device.flags);
+    CHECK(!rtw88_awdl_queue_skb(&device, &skb) && writes == 1 && !kicks);
+    tx_error = -ENOSPC;
+    CHECK(rtw88_awdl_queue_skb(&device, &skb) == -ENOSPC && rejected == 2 && !kicks);
+    rtw88_awdl_kick_tx(&device);
+    CHECK(kicks == 1);
+    rtw_tx(&device, &ctl, &skb);
+    CHECK(writes == 3 && kicks == 1 && rejected == 3);
+    tx_error = 0;
+    rtw_tx(&device, &ctl, &skb);
+    CHECK(writes == 4 && kicks == 2 && rejected == 3);
+    clear_bit(RTW_FLAG_RUNNING, device.flags);
+
+    u8 bytes[36] = {0};
+    skb.data = bytes;
+    for (unsigned ds=0; ds<=3; ++ds) {
+        for (unsigned ht=0; ht<=1; ++ht) {
+            struct ieee80211_hdr *h = (void *)bytes;
+            h->frame_control = cpu_to_le16(0x88 | ds<<8 | ht<<15);
+            unsigned off = ds==3 ? 30 : 24;
+            CHECK(ieee80211_qos_offset(h->frame_control) == off);
+            CHECK(ieee80211_get_hdrlen_from_skb(&skb) == off + 2 + 4*ht);
+        }
+    }
     int result = check_rx_ring();
     if (!result) result = check_rx_range();
     if (!result) result = check_cam();

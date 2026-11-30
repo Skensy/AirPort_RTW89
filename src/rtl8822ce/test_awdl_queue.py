@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(prefix='awdl-queue-') as tmp:
     sdk = subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()
     subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsanitize=address,undefined',
                     '-isysroot', sdk, '-isystem', sdk + '/usr/include/c++/v1',
+                    '-DHAS_TX_BATCH=' + str(int('kickAWDLData' in fixture)),
                     '-DHAS_SPACE_WAKE=' + str(int(space_wake)), '-I', str(testdir), '-I', str(source / 'src/kext'),
                     str(testdir / 'RTW88AWDLManager.cpp'),
                     str(Path(__file__).with_suffix('.cpp')), '-o', str(executable)], check=True)

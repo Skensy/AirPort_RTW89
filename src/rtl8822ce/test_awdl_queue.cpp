@@ -80,6 +80,9 @@ struct Link {
         if (manager._timerDeadlineUS && testNow >= manager._timerDeadlineUS) {
             manager.timerDidFire();
             manager.tick();
+#if HAS_TX_BATCH
+            assert(!radio.queuedDescriptors);
+#endif
         }
     }
 
@@ -173,6 +176,12 @@ int main(int argc, char **argv)
         while (transmitted.size() < target && testNow - start < 30000000) link.advance();
         link.verifyDelivery();
         assert(link.radio.data == target);
+#if HAS_TX_BATCH
+        assert(link.radio.txKicks == manager._dataTxKicks && link.radio.txKicks < target);
+        assert(link.radio.maxBatch == 4);
+        printf("batch frames=%u pci_kicks=%u largest_batch=%u\n", target,
+               link.radio.txKicks, link.radio.maxBatch);
+#endif
         printf("eager submitted=%u rejects=%u simulated_ms=%llu",target,rejects,
                (unsigned long long)((testNow-start)/1000));
 #if HAS_SPACE_WAKE

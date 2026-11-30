@@ -9,7 +9,8 @@ linux = root / 'rtw88-stable/drivers/net/wireless/realtek/rtw88'
 feixiao = root / 'Feixiao'
 tests = Path(__file__).resolve().parent
 functions = {
-    'tx.c': ['void rtw_tx_report_expire(', 'static void rtw_tx_report_enable(',
+    'tx.c': ['static int rtw_tx_submit(', 'void rtw_tx(', 'int rtw88_awdl_queue_skb(',
+             'void rtw88_awdl_kick_tx(', 'void rtw_tx_report_expire(', 'static void rtw_tx_report_enable(',
              'void rtw_tx_report_purge_timer(', 'void rtw_tx_report_enqueue(',
              'void rtw_tx_report_handle(', 'u32 rtw88_tx_report_pending('],
     'pci.c': ['static void rtw_pci_free_rx_ring(', 'static void rtw_pci_arm_rx_slot(',
@@ -37,6 +38,19 @@ with tempfile.TemporaryDirectory(prefix='rtw88-tests-', dir='/tmp') as temp:
     end = awdl.index('        bool ready = false;', start)
     (out / 'audited_awdl.inc').write_text(awdl[start:end])
     station = (feixiao / 'src/kext/RTW88IEEE80211.cpp').read_text()
+    mac = (feixiao/'src/compat/net/mac80211.h').read_text()
+    qos = mac.index('static inline u16 ieee80211_qos_offset(')
+    hdr = mac.index('static inline u16 ieee80211_get_hdrlen_from_skb(', qos)
+    (out/'qos_header.inc').write_text(mac[qos:mac.index('\n}\n', hdr) + 3])
+    rx = station.index('bool RTW88IEEE80211::tryDeliverAWDLDataFrame(')
+    (out/'airlink_rx.inc').write_text(station[rx:station.index('\n}\n', rx) + 3])
+    sdk = subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()
+    subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsanitize=address,undefined',
+                    '-isysroot', sdk, '-isystem', sdk + '/usr/include/c++/v1',
+                    '-I', str(out), '-I', str(feixiao/'src/kext'), str(tests/'test_airlink_rx.cpp'),
+                    '-o', str(out/'airlink-rx')], check=True)
+    subprocess.run([out/'airlink-rx'], check=True)
+    print('PASS AWDL single and aggregated iOS QoS, length header, +HTC, duplicate and malformed input')
     with (out / 'block_ack.inc').open('w') as include:
         for name in ('rxBaSetup', 'sendAddbaRequest', 'sendAddbaResponse', 'handleBackAction'):
             method = station.index(f'RTW88IEEE80211::{name}(')
