@@ -38,6 +38,15 @@ host tests also cover iPhone QoS data with an optional LLC length header and
 the alternate AWDL data header, including mixed receive aggregates. Station
 Wi-Fi reads the QoS TID and aggregation flag before optional HT Control.
 
+On the RTL8822CE, three 32 MiB AirDrop uploads to an iPhone reached 2.15,
+2.17 and 2.19 MB/s. The d18 median was 2.12 MB/s on the same devices.
+Across the three d19 sends, the driver issued 28,197 PCI notifications for
+72,483 data frames and recorded zero queue-full rejections, expirations or
+hardware TX errors during the transfers. One producer wait timed out.
+A 32 MiB return transfer reached 3.00 MB/s and matched the original file
+byte for byte. Six 64 MiB Wi-Fi downloads from the local router reached
+a median of 247.37 Mbit/s with d19 (247.51 Mbit/s over three runs with d18).
+
 The PCI batching and receive-format changes adapt behavior from Anh Tài's
 RTL8852BE implementation to the RTW88 backend. The 59.2 MB/s wire measurement
 in that project was made on different hardware.
