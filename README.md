@@ -25,6 +25,15 @@ USB versions of these cards are not supported.
 
 ### RTL8822CE on macOS Tahoe
 
+Build 2.0.2d20 extends the AWDL unicast rate ladder above 54 Mbps OFDM with
+20 MHz short-GI HT MCS7 (72), MCS13 (115) and MCS15 (144 Mbps). Each tier
+still needs 16 fresh firmware ACKs and a stronger peer RSSI (-50, -47 and
+-44 dBm). A missed ACK at an HT tier steps the flow back to 54 Mbps without
+the one-second 6 Mbps cooldown, and is counted in `AWDL_TX_STATUS_HT_NOACK`.
+Legacy no-ACK handling is unchanged. Host tests cover the descriptors, the
+promotion, the RSSI caps and the step-down. On-device AirDrop measurements
+are pending.
+
 Build 2.0.2d19 batches up to four PCI transmit descriptors per notification
 during fast AWDL unicast. Discovery and low-rate frames trigger an immediate
 notification. The scheduler flushes each partial batch before returning and
@@ -172,12 +181,12 @@ On macOS with the Xcode x86_64 toolchain, run `make rtl8822ce` or `make`.
 It prepares the source, runs the radio and bridge regression tests, builds
 both kexts, checks their pinned executable hashes and verifies the bridge
 binding. Use `make rtl8822ce-source` to inspect the patched source in
-`build/rtl8822ce-2.0.2d19/source/AirPort_RTW88`.
+`build/rtl8822ce-2.0.2d20/source/AirPort_RTW88`.
 
-| Build output under `build/rtl8822ce-2.0.2d19/` | SHA-256 of the Mach-O executable |
+| Build output under `build/rtl8822ce-2.0.2d20/` | SHA-256 of the Mach-O executable |
 | --- | --- |
-| `AirPort_RTW88-2.0.2d19.zip` | `b0bcf1b375ceec9fd5fe9a147ee86398e5904742881d11e426bb00a4e532a61f` |
-| `OwlyAirLinkBridge-rtl8822ce-2.0.2d19.zip` | `6f0510f2b1ace5309e543df4705a748edafddb7e57d209ebf8bece789c57534b` |
+| `AirPort_RTW88-2.0.2d20.zip` | `e093aa1133656a3c363dffd158319f0ed60ad57d5e7e2a16a930a5b3e26f69f7` |
+| `OwlyAirLinkBridge-rtl8822ce-2.0.2d20.zip` | `0589b955038cd8e11ee394195b526403fae5816ed258fcb8f717b6f895e91496` |
 
 The working OpenCore configuration loads the bridge after Lilu and the driver
 after IO80211FamilyLegacy. The corresponding EFI directory names are

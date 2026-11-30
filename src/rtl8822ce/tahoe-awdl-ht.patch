@@ -1,0 +1,254 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d19 — RTL8822CE AWDL batched TX and QoS RX</string>
++	<string>AirPort_RTW88 2.0.2d20 — RTL8822CE AWDL HT unicast rates</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d19</string>
++	<string>2.0.2d20</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d19</string>
++	<string>2.0.2d20</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d19-awdl-batch");
++    setProperty("DriverBuild", "2.0.2d20-awdl-ht");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1895,7 +1895,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d19)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d20)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/RTW88AWDLProtocol.hpp
++++ b/Feixiao/src/kext/RTW88AWDLProtocol.hpp
+@@ -78,9 +78,12 @@
+     uint8_t any=0; for (unsigned i=0;i<6;++i) any|=p[i];
+     return any && !(p[0]&1);
+ }
+-/* Legacy-OFDM unicast ladder for direct AWDL flows.  A tier is only sustained
+- * by fresh firmware ACK reports from the same destination, on the same channel,
+- * at that rate. Each channel keeps its own recent evidence. */
++/* Unicast ladder for direct AWDL flows: legacy OFDM up to 54 Mbps, then
++ * 20 MHz HT short-GI MCS7 (72), MCS13 (115) and MCS15 (144).  The HT keys
++ * are the nominal Mbps and map to explicit descriptors in rtw_tx_awdl_rate().
++ * A tier is only sustained by fresh firmware ACK reports from the same
++ * destination, on the same channel, at that rate. Each channel keeps its own
++ * recent evidence. */
+ inline bool adaptiveRateDevice(uint16_t vendor, uint16_t device) {
+     return vendor == 0x10ec && (device == 0xc822 || device == 0xc82f);
+ }
+@@ -88,8 +91,13 @@
+ struct RateTier { uint8_t mbps; int8_t minRssi; };
+ constexpr RateTier rateLadder[] = {
+     {6, -128}, {24, -65}, {36, -60}, {48, -56}, {54, -52},
++    {72, -50}, {115, -47}, {144, -44},
+ };
+ constexpr unsigned rateTierCount = sizeof(rateLadder) / sizeof(rateLadder[0]);
++// Highest legacy OFDM tier. HT tiers sit above it.
++constexpr unsigned legacyTopTier = 4;
++static_assert(rateLadder[legacyTopTier].mbps == 54, "legacy cap moved");
++inline bool htRate(uint8_t mbps) { return mbps > 54; }
+ constexpr uint16_t ratePromotionAcks = 16;
+ constexpr uint64_t rateEvidenceAgeUS = 750000;
+ 
+@@ -191,7 +199,19 @@
+         if (!valid || !mac || gen != generation || ch != channel ||
+             mbps != currentMbps() || memcmp(dst, mac, sizeof(dst)))
+             return false;
+-        if (!ackedFlag) { invalidate(); return true; }
++        if (!ackedFlag) {
++            /* A lost HT frame steps back to 54 Mbps OFDM, which this flow
++             * already confirmed, instead of restarting at 6 Mbps. The tier
++             * needs a fresh 16-ACK run before it climbs again. */
++            if (tier > legacyTopTier) {
++                tier = static_cast<uint8_t>(legacyTopTier);
++                acked = 0;
++                ++generation;
++                return true;
++            }
++            invalidate();
++            return true;
++        }
+         if (acked < 0xffff) ++acked;
+         lastAckUS = now;
+         return true;
+--- a/Feixiao/src/kext/RTW88IEEE80211.cpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.cpp
+@@ -2123,6 +2123,10 @@
+     const bool acked = (info->flags & IEEE80211_TX_STAT_ACK) != 0;
+     if (acked)
+         __atomic_add_fetch(&_awdlTxStatusAcked, 1U, __ATOMIC_RELAXED);
++    else if (RTW88AWDL::htRate(skb->rtw_tx_awdl_mbps))
++        /* The rate flow steps back to 54 Mbps below. Keep this out of the
++         * scheduler's no-ACK counter, which forces 6 Mbps for one second. */
++        __atomic_add_fetch(&_awdlTxStatusHtNoAck, 1U, __ATOMIC_RELAXED);
+     else
+         __atomic_add_fetch(&_awdlTxStatusNoAck, 1U, __ATOMIC_RELAXED);
+     memcpy(_awdlTxLastDestination, hdr->addr1, sizeof(_awdlTxLastDestination));
+@@ -2200,6 +2204,8 @@
+         &lastReq, &lastC2H, &lastStatus,
+         &fwTxqCtrl, &txRptCtrl, &txRptTime, &c2hQueueDepth);
+     owner->setProperty("RTW88_TXR_DESCRIPTOR_ENABLED", (uint64_t)enabled, 32);
++    owner->setProperty("AWDL_TX_STATUS_HT_NOACK",
++        (uint64_t)__atomic_load_n(&_awdlTxStatusHtNoAck, __ATOMIC_RELAXED), 32);
+     owner->setProperty("RTW88_TXR_PCI_ENQUEUED", (uint64_t)enqueued, 32);
+     owner->setProperty("RTW88_TXR_WAIT_QUEUE_DEPTH", (uint64_t)queueDepth, 32);
+     owner->setProperty("RTW88_TXR_C2H_SEEN", (uint64_t)c2hSeen, 32);
+--- a/Feixiao/src/kext/RTW88IEEE80211.hpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.hpp
+@@ -399,6 +399,7 @@
+     volatile uint32_t   _awdlTxStatusCompleted = 0;
+     volatile uint32_t   _awdlTxStatusAcked = 0;
+     volatile uint32_t   _awdlTxStatusNoAck = 0;
++    volatile uint32_t   _awdlTxStatusHtNoAck = 0;
+     uint8_t             _awdlTxLastDestination[6] = {};
+     volatile uint32_t   _awdlTxLastAcked = 0;
+     /* Single active adaptive flow, synchronised with the interrupt-time TX
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d19", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d20", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/test_v44_awdl_rate.py
++++ b/Feixiao/tests/test_v44_awdl_rate.py
+@@ -29,10 +29,11 @@
+                  unsigned rtw_tx_awdl_generation; };
+ constexpr int DESC_RATE6M=4, DESC_RATE24M=8, DESC_RATE36M=9,
+               DESC_RATE48M=10, DESC_RATE54M=11, RTW_RATEID_G=7,
+-              RTW_CHANNEL_WIDTH_20=0;
++              DESC_RATEMCS7=0x13, DESC_RATEMCS13=0x19, DESC_RATEMCS15=0x1b,
++              RTW_RATEID_BGN_20M_2SS=2, RTW_CHANNEL_WIDTH_20=0;
+ struct rtw_tx_pkt_info {
+     unsigned rate=0, rate_id=0, bw=2;
+-    bool use_rate=false, dis_rate_fallback=false;
++    bool use_rate=false, dis_rate_fallback=false, short_gi=true;
+ };
+ ''' + extract('static bool rtw_tx_is_awdl(') + extract('static void rtw_tx_awdl_rate(') + r'''
+ #include "RTW88AWDLProtocol.hpp"
+@@ -74,7 +75,7 @@
+     frame[27]=1; assert(!rtw_tx_is_awdl(&skb));
+     rtw_tx_pkt_info info;
+     rtw_tx_awdl_rate(&info, 6);
+-    assert(info.rate==DESC_RATE6M && info.rate_id==RTW_RATEID_G);
++    assert(info.rate==DESC_RATE6M && info.rate_id==RTW_RATEID_G && !info.short_gi);
+     assert(info.bw==RTW_CHANNEL_WIDTH_20 && info.use_rate && info.dis_rate_fallback);
+     rtw_tx_awdl_rate(&info, 24); assert(info.rate==DESC_RATE24M);
+     rtw_tx_awdl_rate(&info, 36); assert(info.rate==DESC_RATE36M);
+@@ -82,6 +83,16 @@
+     rtw_tx_awdl_rate(&info, 54); assert(info.rate==DESC_RATE54M);
+     rtw_tx_awdl_rate(&info, 0);  assert(info.rate==DESC_RATE6M);
+     rtw_tx_awdl_rate(&info, 12); assert(info.rate==DESC_RATE6M);
++    /* HT tiers: explicit 20 MHz short-GI MCS, no firmware fallback. */
++    rtw_tx_awdl_rate(&info, 72);
++    assert(info.rate==DESC_RATEMCS7 && info.short_gi && info.rate_id==RTW_RATEID_BGN_20M_2SS);
++    assert(info.bw==RTW_CHANNEL_WIDTH_20 && info.use_rate && info.dis_rate_fallback);
++    rtw_tx_awdl_rate(&info, 115); assert(info.rate==DESC_RATEMCS13 && info.short_gi);
++    rtw_tx_awdl_rate(&info, 144); assert(info.rate==DESC_RATEMCS15 && info.short_gi);
++    rtw_tx_awdl_rate(&info, 54);
++    assert(info.rate==DESC_RATE54M && !info.short_gi && info.rate_id==RTW_RATEID_G);
++    for (unsigned i=0;i<rateTierCount;++i) assert(rateIndex(rateLadder[i].mbps)==i);
++    assert(htRate(72) && htRate(144) && !htRate(54) && !htRate(6));
+ 
+     /* Production rate learner: no ACK evidence means base rate. */
+     const u8 peerA[]={2,0,0,0,0,0x10}, peerB[]={2,0,0,0,0,0x11};
+@@ -178,6 +189,39 @@
+     assert(!sample.fresh(44,now+rateEvidenceAgeUS+1) && !sample.fresh(44,now-1));
+     sample.rssi=0;assert(!sample.fresh(44,now));
+ 
++    /* Strong signal climbs past 54 into the HT tiers, one tier per 16 ACKs. */
++    f.invalidate(); now += 1000;
++    assert(f.select(peerA,149,-40,true,now,false)==6);
++    promote(f,peerA,6,24,-40,now);
++    promote(f,peerA,24,36,-40,now);
++    promote(f,peerA,36,48,-40,now);
++    promote(f,peerA,48,54,-40,now);
++    promote(f,peerA,54,72,-40,now);
++    promote(f,peerA,72,115,-40,now);
++    promote(f,peerA,115,144,-40,now);
++    acks(f,peerA,144,149,now,ratePromotionAcks);
++    assert(f.select(peerA,149,-40,true,now,false)==144);   // ladder cap
++    /* RSSI caps HT: -45 allows MCS13 but not MCS15, -48 only MCS7. */
++    assert(f.select(peerA,149,-45,true,now,false)==115);
++    assert(f.select(peerA,149,-48,true,now,false)==72);
++    assert(f.select(peerA,149,-51,true,now,false)==54);
++    /* An HT no-ACK steps back to 54 Mbps, keeps ACK evidence, and rejects
++     * reports from the old generation. */
++    promote(f,peerA,54,72,-40,now);
++    const uint32_t htGen = f.generation;
++    assert(f.complete(peerA,false,72,149,htGen,now));
++    assert(f.currentMbps()==54 && f.generation!=htGen);
++    assert(!f.complete(peerA,true,72,149,htGen,now));
++    assert(f.select(peerA,149,-40,true,now,false)==54);
++    /* It must rebuild a full ACK run before retrying HT. */
++    acks(f,peerA,54,149,now,ratePromotionAcks-1);
++    assert(f.select(peerA,149,-40,true,now,false)==54);
++    acks(f,peerA,54,149,now,1);
++    assert(f.select(peerA,149,-40,true,now,false)==72);
++    /* A legacy no-ACK still resets to 6. */
++    assert(f.complete(peerA,false,72,149,f.generation,now) && f.currentMbps()==54);
++    assert(f.complete(peerA,false,54,149,f.generation,now) && f.currentMbps()==6);
++
+     /* Stale peer sample resets without needing the age timer. */
+     promote(f,peerA,6,24,-40,now);
+     assert(f.select(peerA,149,-40,false,now,false)==6);
+@@ -190,5 +234,5 @@
+                     '-I', str(root / 'src/kext'),
+                     str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
+     subprocess.run([str(path / 'test')], check=True)
+-print('PASS: AWDL classification, explicit 6/24/36/48/54 Mbps descriptors, '
+-      'adaptive progression/caps, noACK reset, stale evidence and flow switches')
++print('PASS: AWDL classification, explicit 6/24/36/48/54 Mbps and HT MCS7/13/15 descriptors, '
++      'adaptive progression/caps, HT step-down, noACK reset, stale evidence and flow switches')
+--- a/rtw88-stable/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/rtw88-stable/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -541,14 +541,25 @@
+ 
+ static void rtw_tx_awdl_rate(struct rtw_tx_pkt_info *pkt_info, u8 mbps)
+ {
++	/* HT tiers: 20 MHz, short GI, no fallback. The learner only reaches
++	 * them after ACKed 54 Mbps OFDM and steps back to 54 on a no-ACK. */
++	pkt_info->short_gi = false;
+ 	switch (mbps) {
++	case 144: pkt_info->rate = DESC_RATEMCS15; break;
++	case 115: pkt_info->rate = DESC_RATEMCS13; break;
++	case 72:  pkt_info->rate = DESC_RATEMCS7;  break;
+ 	case 54: pkt_info->rate = DESC_RATE54M; break;
+ 	case 48: pkt_info->rate = DESC_RATE48M; break;
+ 	case 36: pkt_info->rate = DESC_RATE36M; break;
+ 	case 24: pkt_info->rate = DESC_RATE24M; break;
+ 	default: pkt_info->rate = DESC_RATE6M; break;
+ 	}
+-	pkt_info->rate_id = RTW_RATEID_G;
++	if (mbps > 54) {
++		pkt_info->short_gi = true;
++		pkt_info->rate_id = RTW_RATEID_BGN_20M_2SS;
++	} else {
++		pkt_info->rate_id = RTW_RATEID_G;
++	}
+ 	pkt_info->bw = RTW_CHANNEL_WIDTH_20;
+ 	pkt_info->use_rate = true;
+ 	pkt_info->dis_rate_fallback = true;
