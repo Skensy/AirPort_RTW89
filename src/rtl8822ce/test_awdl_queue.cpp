@@ -128,6 +128,37 @@ int main(int argc, char **argv)
         printf("paced submitted=%u bytes=%zu simulated_ms=%llu\n", target,
                target * packetLength, (unsigned long long)((testNow - start)/1000));
     }
+#if HAS_AGG
+    {
+        // Same deep backlog with and without an accepted Block Ack agreement.
+        auto run = [](bool aggregate, unsigned &kicks, unsigned &batch) {
+            Link link;
+            link.radio.aggregate = aggregate;
+            constexpr unsigned target = 8192;
+            const uint64_t start = testNow;
+            while (transmitted.size() < target && testNow - start < 30000000) {
+                unsigned room = 256 - link.manager._queueCount;
+                unsigned remaining = target - link.offered;
+                link.offer(room < remaining ? room : remaining);
+                link.advance();
+            }
+            link.verifyDelivery();
+            assert(link.radio.data == target);
+            kicks = link.radio.txKicks; batch = link.radio.maxBatch;
+            if (aggregate) assert(link.manager._dataTxAggregated > target / 2);
+            else assert(!link.manager._dataTxAggregated);
+            return testNow - start;
+        };
+        unsigned singleKicks, singleBatch, aggKicks, aggBatch;
+        const uint64_t single = run(false, singleKicks, singleBatch);
+        const uint64_t aggregated = run(true, aggKicks, aggBatch);
+        assert(singleBatch == 4 && aggBatch > 4 && aggBatch <= 32);
+        assert(aggKicks < singleKicks && aggregated < single);
+        printf("ampdu single_ms=%llu aggregated_ms=%llu kicks=%u/%u largest_batch=%u/%u\n",
+               (unsigned long long)(single/1000), (unsigned long long)(aggregated/1000),
+               singleKicks, aggKicks, singleBatch, aggBatch);
+    }
+#endif
     {
         Link link;
         const unsigned capacity = unsigned(sizeof(link.manager._pending) /

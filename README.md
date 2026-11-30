@@ -25,6 +25,22 @@ USB versions of these cards are not supported.
 
 ### RTL8822CE on macOS Tahoe
 
+Build 2.0.2d21 adds A-MPDU aggregation to fast AWDL unicast. Once the rate
+learner confirms an HT tier, the driver sends an ADDBA request (TID 0, 32-frame
+window) to that peer inside its availability window. After an accepted
+response, data to the peer uses QoS TID 0 in the agreement's sequence space,
+HT frames carry the hardware AGG_EN bit, and the scheduler submits up to 32
+frames per PCI notification, counting 8 us per extra subframe instead of a
+separate channel access. Refusal, three unanswered requests, DELBA, or four
+consecutive failed reports for aggregated frames fall back to single frames
+for 30 s; a second teardown disables aggregation for that peer. The boot
+argument `rtw88awdlampdu=0` keeps AWDL unaggregated. Telemetry:
+`AWDL_AMPDU_STATE`, `_REQUESTS`, `_ACCEPTED`, `_REFUSED`, `_TEARDOWNS`,
+`AWDL_AMPDU_TX`, `AWDL_QOS_TX`, `AWDL_AMPDU_REPORT_OK/FAIL`, `AWDL_BACK_RX`
+and `AWDL_DATA_TX_AGGREGATED`. In the host queue simulation an 8,192-frame
+backlog drains in 3,067 simulated ms instead of 5,017 ms, with 1,156 instead
+of 2,806 PCI notifications. On-device behaviour is not yet measured.
+
 Build 2.0.2d20 extends the AWDL unicast rate ladder above 54 Mbps OFDM with
 20 MHz short-GI HT MCS7 (72), MCS13 (115) and MCS15 (144 Mbps). Each tier
 still needs 16 fresh firmware ACKs and a stronger peer RSSI (-50, -47 and
@@ -189,12 +205,12 @@ On macOS with the Xcode x86_64 toolchain, run `make rtl8822ce` or `make`.
 It prepares the source, runs the radio and bridge regression tests, builds
 both kexts, checks their pinned executable hashes and verifies the bridge
 binding. Use `make rtl8822ce-source` to inspect the patched source in
-`build/rtl8822ce-2.0.2d20/source/AirPort_RTW88`.
+`build/rtl8822ce-2.0.2d21/source/AirPort_RTW88`.
 
-| Build output under `build/rtl8822ce-2.0.2d20/` | SHA-256 of the Mach-O executable |
+| Build output under `build/rtl8822ce-2.0.2d21/` | SHA-256 of the Mach-O executable |
 | --- | --- |
-| `AirPort_RTW88-2.0.2d20.zip` | `e093aa1133656a3c363dffd158319f0ed60ad57d5e7e2a16a930a5b3e26f69f7` |
-| `OwlyAirLinkBridge-rtl8822ce-2.0.2d20.zip` | `0589b955038cd8e11ee394195b526403fae5816ed258fcb8f717b6f895e91496` |
+| `AirPort_RTW88-2.0.2d21.zip` | `ef7b7c5951def53f667a781916ee839f65f1d54b1ca74c00dcd35cd6cebcbdf8` |
+| `OwlyAirLinkBridge-rtl8822ce-2.0.2d21.zip` | `7d3625ebd1aa2cda7fa09ff6d357652cb168df3ab4494eebb87ae42fbb5a8edc` |
 
 The working OpenCore configuration loads the bridge after Lilu and the driver
 after IO80211FamilyLegacy. The corresponding EFI directory names are

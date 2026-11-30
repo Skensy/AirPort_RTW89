@@ -1,0 +1,813 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d20 — RTL8822CE AWDL HT unicast rates</string>
++	<string>AirPort_RTW88 2.0.2d21 — RTL8822CE AWDL A-MPDU</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d20</string>
++	<string>2.0.2d21</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d20</string>
++	<string>2.0.2d21</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/compat/linux/skbuff.h
++++ b/Feixiao/src/compat/linux/skbuff.h
+@@ -63,6 +63,9 @@
+     u16        rtw_tx_awdl_channel;
+     u32        rtw_tx_awdl_generation;
+     u64        rtw_tx_awdl_sent_us;
++    /* AWDL unicast inside an active Block Ack agreement at an HT rate. */
++    bool       rtw_tx_awdl_ampdu;
++    u8         rtw_tx_awdl_agg_num;
+ };
+ 
+ /* sk_buff_head — queue */
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d20-awdl-ht");
++    setProperty("DriverBuild", "2.0.2d21-awdl-ampdu");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1895,7 +1895,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d20)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d21)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/RTW88AWDLManager.cpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.cpp
+@@ -1138,6 +1138,7 @@
+     bool retainedPrefix = false;
+     bool fastUnicast = false;
+     bool paced = false;
++    bool aggBurst = false;
+     const uint32_t noAck = _backend->awdlTxStatusNoAck();
+     if (noAck != _lastNoAck) {
+         _lastNoAck = noAck;
+@@ -1175,6 +1176,7 @@
+         }
+ 
+         bool ready = false;
++        bool agg = false;
+         uint8_t mbps = 6;
+         bool cachedSignal = false;
+         uint32_t generation = 0;
+@@ -1212,6 +1214,8 @@
+                                                     signal.rssi, fresh, now,
+                                                     now < _fastRetryAfterUS,
+                                                     &generation);
++                    agg = _backend->awdlAggregation(destination, window.channel,
++                                                    mbps, now);
+                 }
+                 break;
+             }
+@@ -1228,11 +1232,12 @@
+             // At firmware-confirmed unicast rates >=36 Mbps allow 220 us
+             // for preamble, channel access and ACK. Retain the conservative
+             // allowance for discovery, low rates and the no-ACK fallback.
+-            const unsigned overheadUS = (!multicast && mbps >= 36) ? 220 : 320;
++            const unsigned overheadUS = (agg && aggBurst) ? aggSubframeUS :
++                                        (!multicast && mbps >= 36) ? 220 : 320;
+             finishUS = start + overheadUS + (bits + mbps - 1) / mbps;
+             // Limit queued airtime even when enqueue or control wakes us early.
+             // Let one long base-rate frame start on an idle ring.
+-            paced = submitted >= (mbps > 6 ? maxTxBurst : 1U) ||
++            paced = submitted >= (agg ? maxAggBurst : mbps > 6 ? maxTxBurst : 1U) ||
+                     (start > current && finishUS > current + 4000) ||
+                     finishUS + 3 * 1024 > now + remainingUS;
+         }
+@@ -1244,7 +1249,10 @@
+                     ++pendingKick;
+                     // Sparse, discovery and fallback frames leave immediately.
+                     // A fast burst shares up to four descriptors per PCI kick.
+-                    if (multicast || mbps < 36 || pendingKick == 4) kickPending();
++                    // Inside a Block Ack agreement one kick carries the A-MPDU.
++                    if (multicast || mbps < 36 ||
++                        pendingKick >= (agg ? maxAggBurst : 4U)) kickPending();
++                    if (agg) { aggBurst = true; ++_dataTxAggregated; }
+                     _dataTxBusyUntilUS = finishUS;
+                     if (!multicast && mbps >= 36) fastUnicast = true;
+                     if (cachedSignal) ++_dataTxCachedSignal;
+@@ -1378,6 +1386,7 @@
+     _owner->setProperty("AWDL_DATA_TX", (uint64_t)_dataTx, 32);
+     _owner->setProperty("AWDL_DATA_TX_ATTEMPTS", (uint64_t)_dataTxAttempts, 32);
+     _owner->setProperty("AWDL_DATA_TX_KICKS", (uint64_t)_dataTxKicks, 32);
++    _owner->setProperty("AWDL_DATA_TX_AGGREGATED", (uint64_t)_dataTxAggregated, 32);
+     _owner->setProperty("AWDL_DATA_TX_HW_FAILED", (uint64_t)_dataTxHwFailed, 32);
+     if (_backend) {
+         _owner->setProperty("AWDL_RX_HW_PORT", (uint64_t)(uint32_t)_backend->awdlRXPort(), 32);
+--- a/Feixiao/src/kext/RTW88AWDLManager.hpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.hpp
+@@ -197,6 +197,12 @@
+     uint32_t _dataTxKicks = 0;
+     uint32_t _dataTxAttempts = 0, _dataTxHwFailed = 0;
+     static constexpr unsigned maxTxBurst = 8;
++    /* Inside a Block Ack agreement one PCI kick carries a whole A-MPDU.
++     * Each extra subframe costs its delimiter and padding, not another
++     * channel access and ACK. */
++    static constexpr unsigned maxAggBurst = 32;
++    static constexpr unsigned aggSubframeUS = 8;
++    uint32_t _dataTxAggregated = 0;
+     uint32_t _dataTxPacedDefers = 0, _dataTxBurstTicks = 0;
+     uint32_t _dataTxRate[RTW88AWDL::rateTierCount] = {};
+     uint32_t _dataTxCachedSignal = 0;
+--- a/Feixiao/src/kext/RTW88AWDLProtocol.hpp
++++ b/Feixiao/src/kext/RTW88AWDLProtocol.hpp
+@@ -238,6 +238,159 @@
+     }
+ };
+ 
++/* Originator side of one AWDL Block Ack agreement (TID 0) with the peer that
++ * currently receives fast unicast data. A request is only made after the rate
++ * learner has confirmed an HT tier, inside that peer's availability window.
++ * Refusal, timeout, DELBA or repeated failed reports fall back to the
++ * unaggregated path. Callers serialize access. */
++struct TxBlockAck {
++    enum State : uint8_t { Idle, Pending, Active, Refused };
++    static constexpr uint8_t tid = 0;
++    static constexpr uint8_t maxAttempts = 3;
++    static constexpr uint16_t bufferSize = 32;
++    static constexpr uint64_t requestSpacingUS = 200000;
++    static constexpr uint64_t refuseUS = 30000000;
++    static constexpr uint64_t idleUS = 3000000;
++    static constexpr uint8_t failLimit = 4;
++    static constexpr uint8_t teardownLimit = 2;
++
++    uint8_t peer[6] = {};
++    State state = Idle;
++    uint8_t dialog = 0, attempts = 0, failStreak = 0, peerTeardowns = 0;
++    uint16_t window = 0, nextSeq = 0;
++    uint64_t nextRequestUS = 0, holdUntilUS = 0, lastUseUS = 0;
++    uint32_t requests = 0, accepted = 0, refused = 0, teardowns = 0;
++    bool delbaPending = false;
++    uint8_t delbaPeer[6] = {};
++
++    bool same(const uint8_t *mac) const { return mac && !memcmp(peer, mac, 6); }
++    bool active(const uint8_t *mac) const { return state == Active && same(mac); }
++    void queueDelba() { delbaPending = true; memcpy(delbaPeer, peer, 6); }
++    void hold(uint64_t now) {
++        state = Refused;
++        holdUntilUS = peerTeardowns >= teardownLimit ? ~0ULL : now + refuseUS;
++    }
++    void reset(const uint8_t *mac) {
++        if (state == Active) queueDelba();
++        memcpy(peer, mac, 6);
++        state = Idle; attempts = 0; failStreak = 0; peerTeardowns = 0;
++        window = 0; nextRequestUS = 0; holdUntilUS = 0;
++    }
++    /* Returns true when the caller must send an ADDBA request now, with
++     * `dialog` and SSN `nextSeq`. */
++    bool wantRequest(const uint8_t *mac, uint64_t now) {
++        if (!mac || (mac[0] & 1)) return false;
++        if (!same(mac)) {
++            reset(mac);
++        } else if (lastUseUS && now > lastUseUS && now - lastUseUS > idleUS &&
++                   (state == Active || state == Pending)) {
++            /* A stale agreement is renegotiated; a refusal hold is kept. */
++            if (state == Active) queueDelba();
++            state = Idle; attempts = 0; window = 0; nextRequestUS = 0;
++        }
++        lastUseUS = now;
++        if (state == Active) return false;
++        if (state == Refused) {
++            if (now < holdUntilUS) return false;
++            state = Idle; attempts = 0;
++        }
++        if (state == Pending) {
++            if (now < nextRequestUS) return false;
++            if (attempts >= maxAttempts) { ++refused; hold(now); return false; }
++        }
++        state = Pending;
++        ++attempts; ++requests;
++        if (++dialog == 0) dialog = 1;
++        nextRequestUS = now + requestSpacingUS;
++        return true;
++    }
++    bool response(const uint8_t *mac, uint8_t token, uint16_t status,
++                  uint16_t param, uint64_t now) {
++        if (state != Pending || !same(mac) || token != dialog ||
++            ((param >> 2) & 15U) != tid) return false;
++        if (status != 0 || !(param & 2U)) { ++refused; hold(now); return true; }
++        uint16_t w = param >> 6;
++        if (!w || w > bufferSize) w = bufferSize;
++        window = w; state = Active; failStreak = 0; ++accepted;
++        return true;
++    }
++    /* DELBA from the recipient (initiator bit clear) ends our agreement. */
++    bool delba(const uint8_t *mac, uint16_t param, uint64_t now) {
++        if (!same(mac) || (param >> 12) != tid || (param & 0x0800U) ||
++            (state != Active && state != Pending)) return false;
++        ++teardowns; ++peerTeardowns; hold(now);
++        return true;
++    }
++    /* Firmware report for an aggregated MPDU. Returns true on teardown. */
++    bool report(const uint8_t *mac, bool acked, uint64_t now) {
++        if (!active(mac)) return false;
++        if (acked) { failStreak = 0; return false; }
++        if (++failStreak < failLimit) return false;
++        ++teardowns; ++peerTeardowns; queueDelba(); hold(now);
++        return true;
++    }
++    uint16_t takeSeq() { const uint16_t s = nextSeq; nextSeq = (nextSeq + 1) & 4095U; return s; }
++    /* rtw88 MAX_AGG_NUM counts pairs of MPDUs. */
++    uint8_t maxAggNum() const { return window >= 2 ? uint8_t(window / 2 - 1) : 0; }
++};
++
++constexpr uint8_t awdlBssid[6] = {0x00,0x25,0x00,0xff,0x94,0x73};
++constexpr size_t addbaRequestSize = 24 + 9;
++constexpr size_t delbaSize = 24 + 6;
++
++inline void backHeader(uint8_t *f, const uint8_t peer[6], const uint8_t own[6],
++                       uint16_t mgmtSeq, uint8_t action) {
++    f[0] = 0xd0; f[1] = 0;
++    memcpy(f + 4, peer, 6); memcpy(f + 10, own, 6); memcpy(f + 16, awdlBssid, 6);
++    const uint16_t sc = uint16_t((mgmtSeq & 4095U) << 4);
++    f[22] = uint8_t(sc); f[23] = uint8_t(sc >> 8);
++    f[24] = 3; f[25] = action;
++}
++inline size_t buildAddbaRequest(uint8_t *f, size_t n, const uint8_t peer[6],
++                                const uint8_t own[6], uint16_t mgmtSeq,
++                                uint8_t dialog, uint16_t ssn) {
++    if (!f || n < addbaRequestSize || !peer || !own) return 0;
++    memset(f, 0, addbaRequestSize);
++    backHeader(f, peer, own, mgmtSeq, 0);
++    f[26] = dialog;
++    const uint16_t param = uint16_t(2U | (TxBlockAck::tid << 2) |
++                                    (TxBlockAck::bufferSize << 6));
++    f[27] = uint8_t(param); f[28] = uint8_t(param >> 8);
++    /* Timeout 0; SSN in bits 4-15. */
++    const uint16_t ssc = uint16_t((ssn & 4095U) << 4);
++    f[31] = uint8_t(ssc); f[32] = uint8_t(ssc >> 8);
++    return addbaRequestSize;
++}
++inline size_t buildDelba(uint8_t *f, size_t n, const uint8_t peer[6],
++                         const uint8_t own[6], uint16_t mgmtSeq) {
++    if (!f || n < delbaSize || !peer || !own) return 0;
++    memset(f, 0, delbaSize);
++    backHeader(f, peer, own, mgmtSeq, 2);
++    const uint16_t param = uint16_t(0x0800U | (TxBlockAck::tid << 12)); /* we are the originator */
++    f[26] = uint8_t(param); f[27] = uint8_t(param >> 8);
++    f[28] = 37; /* reason: QSTA end of use (END_BA) */
++    return delbaSize;
++}
++/* Parse a BACK action addressed to `own` on the AWDL BSSID. */
++struct BackAction { uint8_t action = 0, dialog = 0; uint16_t status = 0, param = 0; };
++inline bool parseAwdlBack(const uint8_t *f, size_t n, const uint8_t own[6], BackAction &out) {
++    if (!f || !own || n < 26 || f[0] != 0xd0 || (f[1] & 0x47) || f[24] != 3 ||
++        memcmp(f + 4, own, 6) || memcmp(f + 16, awdlBssid, 6) || (f[10] & 1)) return false;
++    BackAction a; a.action = f[25];
++    if (a.action == 1) {
++        if (n < 33) return false;
++        a.dialog = f[26];
++        a.status = uint16_t(f[27] | f[28] << 8);
++        a.param = uint16_t(f[29] | f[30] << 8);
++    } else if (a.action == 2) {
++        if (n < 30) return false;
++        a.param = uint16_t(f[26] | f[27] << 8);
++    } else if (a.action != 0) {
++        return false;
++    }
++    out = a; return true;
++}
++
+ // mac80211 normally suppresses duplicate MPDUs. The direct AWDL RX path
+ // bypasses it. Remember a bounded recent history per transmitter/TID/sequence,
+ // and suppress only an explicitly marked 802.11 retry of a delivered MPDU.
+--- a/Feixiao/src/kext/RTW88IEEE80211.cpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.cpp
+@@ -13,6 +13,7 @@
+ #include <sys/mbuf.h>
+ #include <string.h>
+ #include <sys/random.h>
++#include <pexpert/pexpert.h>
+ 
+ /* Debug stage checkpoint — logs message only (no sleep). */
+ #define RTW88_STAGE(fmt, ...) IOLog("rtw88: ---- STAGE: " fmt " ----\n", ##__VA_ARGS__)
+@@ -571,6 +572,12 @@
+      * fixed 6/24 behaviour instead of running unsynchronised learning. */
+     if (pci && RTW88AWDL::adaptiveRateDevice(pci->vendor, pci->device))
+         _awdlRateLock = IOSimpleLockAlloc();
++    {
++        /* rtw88awdlampdu=0 keeps AWDL data unaggregated. */
++        uint32_t ampdu = 1;
++        if (PE_parse_boot_argn("rtw88awdlampdu", &ampdu, sizeof(ampdu)) && !ampdu)
++            _awdlAmpduDisabled = true;
++    }
+     _connectTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::connectTCFn,
+                                        (thread_call_param_t)this);
+     _manualScanTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::manualScanTCFn,
+@@ -622,6 +629,12 @@
+      * fixed 6/24 behaviour instead of running unsynchronised learning. */
+     if (pci && RTW88AWDL::adaptiveRateDevice(pci->vendor, pci->device))
+         _awdlRateLock = IOSimpleLockAlloc();
++    {
++        /* rtw88awdlampdu=0 keeps AWDL data unaggregated. */
++        uint32_t ampdu = 1;
++        if (PE_parse_boot_argn("rtw88awdlampdu", &ampdu, sizeof(ampdu)) && !ampdu)
++            _awdlAmpduDisabled = true;
++    }
+ 
+     _connectTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::connectTCFn,
+                                        (thread_call_param_t)this);
+@@ -1505,6 +1518,12 @@
+         break;
+ 
+     case 0x00D0: /* action */
++        /* Block Ack actions from an AWDL peer answer our ADDBA request. They
++         * are not AWDL vendor actions, so IO80211 has no use for them. */
++        if (handleAwdlBackAction(skb->data, skb->len)) {
++            kfree_skb(skb);
++            break;
++        }
+         /* AWDL/P2P action frames are meaningful even while the infrastructure
+          * STA is not associated. Give the native virtual interface a copy
+          * before handling infrastructure BlockAck actions locally. */
+@@ -2139,6 +2158,12 @@
+             _awdlRateFlow.complete(hdr->addr1, acked, skb->rtw_tx_awdl_mbps,
+                                    skb->rtw_tx_awdl_channel, skb->rtw_tx_awdl_generation, now);
+         }
++        if (skb->rtw_tx_awdl_ampdu) {
++            if (acked) ++_awdlAmpduReportOk; else ++_awdlAmpduReportFail;
++            /* A teardown queues a DELBA; awdlAggregation() sends it from
++             * the work loop, never from this completion context. */
++            _awdlBa.report(hdr->addr1, acked, now);
++        }
+         IOSimpleLockUnlockEnableInterrupt(_awdlRateLock, irq);
+     }
+ }
+@@ -2167,6 +2192,73 @@
+     IOSimpleLockUnlockEnableInterrupt(_awdlRateLock, irq);
+ }
+ 
++bool RTW88IEEE80211::awdlAggregation(const uint8_t *dst, uint16_t channel,
++                                     uint8_t mbps, uint64_t nowUS)
++{
++    if (!_awdlRateLock || _awdlAmpduDisabled || !dst || (dst[0] & 1U) ||
++        !channel || channel != _awdlChannel)
++        return false;
++    bool request = false, active = false, delba = false;
++    uint8_t dialog = 0, delbaPeer[6] = {};
++    uint16_t ssn = 0;
++    IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
++    /* Only negotiate once the learner has confirmed an HT tier; keep an
++     * existing agreement through a temporary step-down to legacy rates. */
++    if (RTW88AWDL::htRate(mbps)) {
++        request = _awdlBa.wantRequest(dst, nowUS);
++        dialog = _awdlBa.dialog;
++        ssn = _awdlBa.nextSeq;
++    }
++    active = _awdlBa.active(dst) && RTW88AWDL::htRate(mbps);
++    if (_awdlBa.delbaPending) {
++        delba = true;
++        memcpy(delbaPeer, _awdlBa.delbaPeer, sizeof(delbaPeer));
++        _awdlBa.delbaPending = false;
++    }
++    IOSimpleLockUnlockEnableInterrupt(_awdlRateLock, irq);
++    if (delba) sendAwdlBackFrame(delbaPeer, false, 0, 0);
++    if (request) sendAwdlBackFrame(dst, true, dialog, ssn);
++    return active;
++}
++
++void RTW88IEEE80211::sendAwdlBackFrame(const uint8_t *peer, bool request,
++                                       uint8_t dialog, uint16_t ssn)
++{
++    uint8_t f[RTW88AWDL::addbaRequestSize] = {};
++    const uint16_t seq = (uint16_t)(_txSeq++ & 0x0fff);
++    const size_t n = request
++        ? RTW88AWDL::buildAddbaRequest(f, sizeof(f), peer, _awdlAddress, seq, dialog, ssn)
++        : RTW88AWDL::buildDelba(f, sizeof(f), peer, _awdlAddress, seq);
++    if (!n) return;
++    const bool sent = txMgmtFrame(f, (uint32_t)n);
++    IOLog("rtw88: AWDL %s %02x:%02x:%02x:%02x:%02x:%02x dialog=%u ssn=%u sent=%d\n",
++          request ? "ADDBA request" : "DELBA", peer[0], peer[1], peer[2],
++          peer[3], peer[4], peer[5], dialog, ssn, sent);
++}
++
++bool RTW88IEEE80211::handleAwdlBackAction(const uint8_t *frame, uint32_t len)
++{
++    RTW88AWDL::BackAction a;
++    if (!_awdlReceiveMode || !RTW88AWDL::parseAwdlBack(frame, len, _awdlAddress, a))
++        return false;
++    __atomic_add_fetch(&_awdlBackRx, 1U, __ATOMIC_RELAXED);
++    if (!_awdlRateLock || a.action == 0)
++        return true;   /* Inbound ADDBA requests keep the previous behaviour. */
++    const uint64_t now = rtw88MonotonicUS();
++    bool changed = false;
++    IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
++    if (a.action == 1)
++        changed = _awdlBa.response(frame + 10, a.dialog, a.status, a.param, now);
++    else
++        changed = _awdlBa.delba(frame + 10, a.param, now);
++    const auto state = _awdlBa.state;
++    const uint16_t window = _awdlBa.window;
++    IOSimpleLockUnlockEnableInterrupt(_awdlRateLock, irq);
++    IOLog("rtw88: AWDL BACK action=%u status=%u param=0x%04x matched=%d state=%u window=%u\n",
++          a.action, a.status, a.param, changed, (unsigned)state, window);
++    return true;
++}
++
+ uint32_t RTW88IEEE80211::awdlTxUnicastSubmitted() const
+ { return __atomic_load_n(&_awdlTxUnicastSubmitted, __ATOMIC_RELAXED); }
+ uint32_t RTW88IEEE80211::awdlTxMulticastSubmitted() const
+@@ -2206,6 +2298,24 @@
+     owner->setProperty("RTW88_TXR_DESCRIPTOR_ENABLED", (uint64_t)enabled, 32);
+     owner->setProperty("AWDL_TX_STATUS_HT_NOACK",
+         (uint64_t)__atomic_load_n(&_awdlTxStatusHtNoAck, __ATOMIC_RELAXED), 32);
++    if (_awdlRateLock) {
++        IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
++        const RTW88AWDL::TxBlockAck ba = _awdlBa;
++        IOSimpleLockUnlockEnableInterrupt(_awdlRateLock, irq);
++        static const char *const states[] = {"idle", "pending", "active", "refused"};
++        owner->setProperty("AWDL_AMPDU_STATE", _awdlAmpduDisabled ? "disabled" :
++                           states[ba.state < 4 ? ba.state : 0]);
++        owner->setProperty("AWDL_AMPDU_WINDOW", (uint64_t)ba.window, 32);
++        owner->setProperty("AWDL_AMPDU_REQUESTS", (uint64_t)ba.requests, 32);
++        owner->setProperty("AWDL_AMPDU_ACCEPTED", (uint64_t)ba.accepted, 32);
++        owner->setProperty("AWDL_AMPDU_REFUSED", (uint64_t)ba.refused, 32);
++        owner->setProperty("AWDL_AMPDU_TEARDOWNS", (uint64_t)ba.teardowns, 32);
++    }
++    owner->setProperty("AWDL_AMPDU_TX", (uint64_t)__atomic_load_n(&_awdlAmpduTx, __ATOMIC_RELAXED), 32);
++    owner->setProperty("AWDL_QOS_TX", (uint64_t)__atomic_load_n(&_awdlQosTx, __ATOMIC_RELAXED), 32);
++    owner->setProperty("AWDL_AMPDU_REPORT_OK", (uint64_t)_awdlAmpduReportOk, 32);
++    owner->setProperty("AWDL_AMPDU_REPORT_FAIL", (uint64_t)_awdlAmpduReportFail, 32);
++    owner->setProperty("AWDL_BACK_RX", (uint64_t)__atomic_load_n(&_awdlBackRx, __ATOMIC_RELAXED), 32);
+     owner->setProperty("RTW88_TXR_PCI_ENQUEUED", (uint64_t)enqueued, 32);
+     owner->setProperty("RTW88_TXR_WAIT_QUEUE_DEPTH", (uint64_t)queueDepth, 32);
+     owner->setProperty("RTW88_TXR_C2H_SEEN", (uint64_t)c2hSeen, 32);
+@@ -4063,8 +4173,26 @@
+     const uint16_t ethertype = (uint16_t)((eh[12] << 8) | eh[13]);
+     const uint32_t paylen = (uint32_t)total - 14;
+ 
+-    /* 24-byte 802.11 header + 8-byte AWDL SNAP + 8-byte AWDL data header. */
+-    const uint32_t framelen = 24 + 8 + 8 + paylen;
++    /* While a Block Ack agreement with this peer is active, data uses QoS
++     * TID 0 with the agreement's sequence space; HT frames are aggregated. */
++    const bool unicastDst = (eh[0] & 1U) == 0;
++    bool qos = false, ampdu = false;
++    uint16_t qosSeq = 0;
++    uint8_t aggNum = 0;
++    if (unicastDst && _awdlRateLock && !_awdlAmpduDisabled) {
++        IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
++        if (_awdlBa.active(eh)) {
++            qos = true;
++            qosSeq = _awdlBa.takeSeq();
++            ampdu = RTW88AWDL::htRate(mbps);
++            aggNum = _awdlBa.maxAggNum();
++        }
++        IOSimpleLockUnlockEnableInterrupt(_awdlRateLock, irq);
++    }
++    const uint32_t hdrlen = qos ? 26 : 24;
++
++    /* 802.11 header + 8-byte AWDL SNAP + 8-byte AWDL data header. */
++    const uint32_t framelen = hdrlen + 8 + 8 + paylen;
+     struct sk_buff *skb = alloc_skb(framelen + 128, GFP_ATOMIC);
+     if (!skb) {
+         mbuf_freem(m);
+@@ -4073,14 +4201,21 @@
+     skb_reserve(skb, 128);
+ 
+     struct ieee80211_hdr_3addr *h =
+-        (struct ieee80211_hdr_3addr *)skb_put(skb, 24);
+-    bzero(h, sizeof(*h));
+-    h->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA);
++        (struct ieee80211_hdr_3addr *)skb_put(skb, hdrlen);
++    bzero(h, hdrlen);
++    h->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA |
++                                   (qos ? IEEE80211_STYPE_QOS_DATA : 0));
+     memcpy(h->addr1, eh, 6);       /* peer / multicast destination */
+     memcpy(h->addr2, _awdlAddress, 6); /* Same virtual identity as action frames. */
+     static const uint8_t awdlBssid[6] = {0x00,0x25,0x00,0xff,0x94,0x73};
+     memcpy(h->addr3, awdlBssid, sizeof(awdlBssid));
+-    h->seq_ctrl = cpu_to_le16((uint16_t)(_txSeq++ & 0x0fff) << 4);
++    if (qos) {
++        /* QoS Control: TID 0, normal (implicit Block Ack) policy. */
++        h->seq_ctrl = cpu_to_le16((uint16_t)(qosSeq & 0x0fff) << 4);
++        ((uint8_t *)h)[24] = RTW88AWDL::TxBlockAck::tid;
++    } else {
++        h->seq_ctrl = cpu_to_le16((uint16_t)(_txSeq++ & 0x0fff) << 4);
++    }
+ 
+     /* LLC/SNAP with Apple's AWDL OUI and AWDL protocol ID 0x0800. */
+     uint8_t *snap = skb_put(skb, 8);
+@@ -4119,6 +4254,8 @@
+         skb->rtw_tx_awdl_mbps = rate < RTW88AWDL::rateTierCount ? mbps : 6;
+         skb->rtw_tx_awdl_channel = channel;
+         skb->rtw_tx_awdl_generation = generation;
++        skb->rtw_tx_awdl_ampdu = ampdu;
++        skb->rtw_tx_awdl_agg_num = aggNum;
+     }
+     if (multicast) {
+         info->flags |= IEEE80211_TX_CTL_NO_ACK;
+@@ -4149,6 +4286,8 @@
+         __atomic_add_fetch(&_awdlTxMulticastSubmitted, 1U, __ATOMIC_RELAXED);
+     else
+         __atomic_add_fetch(&_awdlTxUnicastSubmitted, 1U, __ATOMIC_RELAXED);
++    if (qos) __atomic_add_fetch(&_awdlQosTx, 1U, __ATOMIC_RELAXED);
++    if (ampdu) __atomic_add_fetch(&_awdlAmpduTx, 1U, __ATOMIC_RELAXED);
+     if (requested) __atomic_add_fetch(&_awdlTxStatusRequested, 1U, __ATOMIC_RELAXED);
+     return true;
+ }
+--- a/Feixiao/src/kext/RTW88IEEE80211.hpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.hpp
+@@ -206,6 +206,11 @@
+                              uint32_t *generation);
+     bool      awdlAdaptiveRatesEnabled() const { return _awdlRateLock != nullptr; }
+     void      awdlResetRateLearning();
++    /* Drive the AWDL Block Ack agreement for one ready unicast frame at
++     * `mbps`. May send ADDBA/DELBA. Returns true when the frame will be
++     * sent as part of an A-MPDU. */
++    bool      awdlAggregation(const uint8_t *dst, uint16_t channel, uint8_t mbps,
++                              uint64_t nowUS);
+     void      copyAWDLTxLastDestination(uint8_t out[6]) const;
+     bool      awdlTxLastAcked() const;
+     void      publishTxReportDiagnostics(IOService *owner);
+@@ -304,6 +309,9 @@
+     void      sendAddbaResponse(uint8_t tid, uint8_t dialog,
+                                 uint16_t req_param, uint16_t ba_timeout, uint16_t window);
+     void      handleBackAction(const uint8_t *b, uint32_t len);
++    bool      handleAwdlBackAction(const uint8_t *frame, uint32_t len);
++    void      sendAwdlBackFrame(const uint8_t *peer, bool request, uint8_t dialog,
++                                uint16_t ssn);
+ 
+     /* RX A-MPDU reorder + delivery */
+     void      deliverDataFrame(struct sk_buff *skb);   /* strip 802.11, inject */
+@@ -407,6 +415,14 @@
+     IOSimpleLock       *_awdlRateLock = nullptr;
+     uint64_t            _awdlLastReportUS = 0;
+     RTW88AWDL::ChannelRates _awdlRateFlow;
++    /* AWDL TX Block Ack agreement, also under _awdlRateLock. */
++    RTW88AWDL::TxBlockAck _awdlBa;
++    bool                _awdlAmpduDisabled = false;
++    volatile uint32_t   _awdlAmpduTx = 0;
++    volatile uint32_t   _awdlQosTx = 0;
++    volatile uint32_t   _awdlAmpduReportOk = 0;
++    volatile uint32_t   _awdlAmpduReportFail = 0;
++    volatile uint32_t   _awdlBackRx = 0;
+     uint8_t             _macAddr[6]   = {};
+     uint32_t            _timeoutMs    = 0;
+ 
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d20", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d21", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
++++ b/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
+@@ -128,13 +128,17 @@
+   return mbps;
+  }
+  void awdlResetRateLearning(){rateFlow.invalidate();}
++ bool aggregate=false; unsigned aggCalls=0;
++ bool awdlAggregation(const uint8_t*,uint16_t,uint8_t mbps,uint64_t){
++  ++aggCalls; return aggregate && mbps>54;
++ }
+  void ackRate(unsigned n){
+   for(unsigned i=0;i<n;++i)
+    assert(rateFlow.complete(lastDst,true,lastRate,lastRateChannel,lastGeneration,testNow));
+  }
+  unsigned queuedDescriptors=0, txKicks=0, maxBatch=0;
+  void kickAWDLData(){
+-  assert(queuedDescriptors && queuedDescriptors<=4);
++  assert(queuedDescriptors && queuedDescriptors<=(aggregate?32U:4U));
+   if (queuedDescriptors>maxBatch) maxBatch=queuedDescriptors;
+   ++txKicks; queuedDescriptors=0;
+  }
+--- a/Feixiao/tests/test_v221_awdl_ampdu.py
++++ b/Feixiao/tests/test_v221_awdl_ampdu.py
+@@ -0,0 +1,167 @@
++"""Execute the production AWDL Block Ack originator, BACK frame codecs and the
++rtw88 descriptor helpers that classify AWDL QoS data and enable A-MPDU."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++source = (root.parent / 'rtw88-stable/drivers/net/wireless/realtek/rtw88/tx.c').read_text()
++
++def extract(signature):
++    start = source.index(signature)
++    end = source.index('{', start) + 1
++    depth = 1
++    while depth:
++        depth += (source[end] == '{') - (source[end] == '}')
++        end += 1
++    return source[start:end]
++
++code = r'''
++#include <cassert>
++#include <cstdint>
++#include <cstring>
++using u8 = uint8_t;
++struct sk_buff { u8 *data; unsigned len; u8 rtw_tx_awdl_mbps;
++                 bool rtw_tx_awdl_ampdu; u8 rtw_tx_awdl_agg_num; };
++constexpr unsigned RTK_TX_MAX_AGG_NUM_MASK = 0x1f;
++struct rtw_tx_pkt_info { bool ampdu_en=false; unsigned ampdu_factor=0, ampdu_density=0; };
++''' + extract('static bool rtw_tx_is_awdl(') + extract('static void rtw_tx_awdl_ampdu(') + r'''
++#include "RTW88AWDLProtocol.hpp"
++using namespace RTW88AWDL;
++
++int main() {
++    const u8 own[6]={2,0,0,0,0,1}, phone[6]={2,0,0,0,0,2}, other[6]={2,0,0,0,0,3};
++    const u8 group[6]={0x33,0x33,0,0,0,1};
++    uint64_t now = 5000000;
++
++    /* --- Originator state machine --- */
++    TxBlockAck ba;
++    assert(!ba.wantRequest(group, now) && !ba.wantRequest(nullptr, now));
++    assert(ba.wantRequest(phone, now) && ba.state==TxBlockAck::Pending);
++    assert(ba.dialog==1 && ba.attempts==1 && ba.requests==1);
++    assert(!ba.wantRequest(phone, now+1000));              // spacing
++    assert(!ba.active(phone));
++    // Wrong token, TID or peer do not complete the request.
++    const uint16_t okParam = uint16_t(2U | (64U<<6));
++    assert(!ba.response(phone, 9, 0, okParam, now));
++    assert(!ba.response(phone, 1, 0, uint16_t(okParam | (5U<<2)), now));
++    assert(!ba.response(other, 1, 0, okParam, now));
++    assert(ba.response(phone, 1, 0, okParam, now));
++    assert(ba.active(phone) && !ba.active(other) && ba.window==TxBlockAck::bufferSize);
++    assert(ba.maxAggNum()==15 && ba.accepted==1);
++    assert(!ba.wantRequest(phone, now+1));                 // already active
++    // Sequence space starts at the SSN announced in the request and wraps.
++    ba.nextSeq = 4094;
++    assert(ba.takeSeq()==4094 && ba.takeSeq()==4095 && ba.takeSeq()==0);
++    // Three failed reports are tolerated; the fourth tears down and queues DELBA.
++    for (int i=0;i<3;++i) assert(!ba.report(phone,false,now));
++    assert(!ba.report(phone,true,now));                    // ACK clears the streak
++    for (int i=0;i<3;++i) assert(!ba.report(phone,false,now));
++    assert(ba.report(phone,false,now));
++    assert(ba.state==TxBlockAck::Refused && ba.delbaPending && !memcmp(ba.delbaPeer,phone,6));
++    assert(ba.teardowns==1 && !ba.active(phone));
++    ba.delbaPending=false;
++    // Held for 30 s, then one new negotiation.
++    assert(!ba.wantRequest(phone, now+TxBlockAck::refuseUS-1));
++    now += TxBlockAck::refuseUS;
++    assert(ba.wantRequest(phone, now) && ba.dialog==2);
++    assert(ba.response(phone, 2, 0, uint16_t(2U | (8U<<6)), now) && ba.window==8 && ba.maxAggNum()==3);
++    // Second teardown for the same peer disables aggregation until the peer changes.
++    for (int i=0;i<4;++i) ba.report(phone,false,now);
++    assert(ba.state==TxBlockAck::Refused && ba.holdUntilUS==~0ULL);
++    assert(!ba.wantRequest(phone, now+100000000ULL));
++    // A new peer starts clean and tears nothing down (old agreement inactive).
++    ba.delbaPending=false;
++    assert(ba.wantRequest(other, now+100000000ULL) && !ba.delbaPending);
++
++    /* Refusal, silence and DELBA. */
++    TxBlockAck r; now = 100000000;
++    assert(r.wantRequest(phone, now));
++    assert(r.response(phone, r.dialog, 37, okParam, now) && r.state==TxBlockAck::Refused && r.refused==1);
++    TxBlockAck s; now = 200000000;
++    assert(s.wantRequest(phone, now));
++    assert(s.wantRequest(phone, now+TxBlockAck::requestSpacingUS));
++    assert(s.wantRequest(phone, now+2*TxBlockAck::requestSpacingUS) && s.attempts==3);
++    assert(!s.wantRequest(phone, now+3*TxBlockAck::requestSpacingUS));
++    assert(s.state==TxBlockAck::Refused && s.refused==1);
++    TxBlockAck d; now = 300000000;
++    assert(d.wantRequest(phone, now) && d.response(phone, d.dialog, 0, okParam, now));
++    assert(!d.delba(phone, uint16_t(0x0800U), now));        // initiator=1 is not ours
++    assert(!d.delba(phone, uint16_t(3U<<12), now));         // other TID
++    assert(d.delba(phone, 0, now) && d.state==TxBlockAck::Refused && !d.delbaPending);
++    // An idle agreement is replaced, and its peer is told.
++    TxBlockAck idle; now = 400000000;
++    assert(idle.wantRequest(phone, now) && idle.response(phone, idle.dialog, 0, okParam, now));
++    assert(idle.wantRequest(phone, now+TxBlockAck::idleUS+1));
++    assert(idle.delbaPending && idle.state==TxBlockAck::Pending);
++
++    /* --- BACK frame codecs --- */
++    u8 f[64]={};
++    assert(buildAddbaRequest(f, sizeof(f), phone, own, 77, 5, 123)==addbaRequestSize);
++    assert(f[0]==0xd0 && !memcmp(f+4,phone,6) && !memcmp(f+10,own,6) && !memcmp(f+16,awdlBssid,6));
++    assert(((f[22]|f[23]<<8)>>4)==77 && f[24]==3 && f[25]==0 && f[26]==5);
++    const uint16_t param = uint16_t(f[27]|f[28]<<8);
++    assert((param&1)==0 && (param&2) && ((param>>2)&15)==0 && (param>>6)==TxBlockAck::bufferSize);
++    assert(!f[29] && !f[30] && ((f[31]|f[32]<<8)>>4)==123 && !((f[31]|f[32]<<8)&15));
++    assert(!buildAddbaRequest(f, addbaRequestSize-1, phone, own, 0, 1, 0));
++    assert(buildDelba(f, sizeof(f), phone, own, 78)==delbaSize);
++    assert(f[25]==2 && (f[26]|f[27]<<8)==0x0800 && f[28]==37);
++
++    // Response from the phone, as the recipient builds it.
++    u8 resp[33]={0xd0,0};
++    memcpy(resp+4,own,6); memcpy(resp+10,phone,6); memcpy(resp+16,awdlBssid,6);
++    resp[24]=3; resp[25]=1; resp[26]=5; resp[27]=0; resp[28]=0;
++    resp[29]=uint8_t(okParam); resp[30]=uint8_t(okParam>>8);
++    BackAction a;
++    assert(parseAwdlBack(resp, sizeof(resp), own, a) && a.action==1 && a.dialog==5 && a.status==0 && a.param==okParam);
++    assert(!parseAwdlBack(resp, 32, own, a));
++    assert(!parseAwdlBack(resp, sizeof(resp), other, a));       // not addressed to us
++    resp[16]^=1; assert(!parseAwdlBack(resp, sizeof(resp), own, a)); resp[16]^=1;  // infra BSSID
++    resp[24]=127; assert(!parseAwdlBack(resp, sizeof(resp), own, a)); resp[24]=3;
++    resp[1]=0x40; assert(!parseAwdlBack(resp, sizeof(resp), own, a)); resp[1]=0; // protected
++    resp[25]=7; assert(!parseAwdlBack(resp, sizeof(resp), own, a)); resp[25]=1;
++    u8 del[30]={0xd0,0}; memcpy(del+4,own,6); memcpy(del+10,phone,6); memcpy(del+16,awdlBssid,6);
++    del[24]=3; del[25]=2;
++    assert(parseAwdlBack(del, sizeof(del), own, a) && a.action==2 && a.param==0);
++
++    /* --- Descriptor classification and aggregation --- */
++    const u8 snap[10]={0xaa,0xaa,3,0,0x17,0xf2,8,0,3,4};
++    u8 data[64]={};
++    sk_buff skb{data, 42, 144, true, 15};
++    memcpy(data+16,awdlBssid,6);
++    data[0]=0x88; memcpy(data+26,snap,10);
++    assert(rtw_tx_is_awdl(&skb));
++    data[24]=0x10; assert(rtw_tx_is_awdl(&skb)); data[24]=0;      // EOSP is harmless
++    data[24]=0x20; assert(!rtw_tx_is_awdl(&skb)); data[24]=0;     // no-ack policy
++    data[24]=0x80; assert(!rtw_tx_is_awdl(&skb)); data[24]=0;     // A-MSDU
++    data[24]=0x05; assert(!rtw_tx_is_awdl(&skb)); data[24]=0;     // other TID
++    skb.len=41; assert(!rtw_tx_is_awdl(&skb)); skb.len=42;
++    data[1]=0x40; assert(!rtw_tx_is_awdl(&skb)); data[1]=0;
++    data[0]=0x08; assert(!rtw_tx_is_awdl(&skb));                  // non-QoS needs SNAP at 24
++    memcpy(data+24,snap,10); assert(rtw_tx_is_awdl(&skb));
++    rtw_tx_pkt_info info;
++    rtw_tx_awdl_ampdu(&info, &skb);
++    assert(info.ampdu_en && info.ampdu_factor==15 && info.ampdu_density==7);
++    rtw_tx_pkt_info legacy; skb.rtw_tx_awdl_mbps=54; rtw_tx_awdl_ampdu(&legacy, &skb);
++    assert(!legacy.ampdu_en && !legacy.ampdu_factor);
++    rtw_tx_pkt_info none; skb.rtw_tx_awdl_mbps=144; skb.rtw_tx_awdl_ampdu=false;
++    rtw_tx_awdl_ampdu(&none, &skb); assert(!none.ampdu_en);
++    skb.rtw_tx_awdl_ampdu=true; skb.rtw_tx_awdl_agg_num=0xff;
++    rtw_tx_pkt_info clip; rtw_tx_awdl_ampdu(&clip, &skb); assert(clip.ampdu_factor==0x1f);
++}
++'''
++with tempfile.TemporaryDirectory() as td:
++    path = Path(td)
++    (path / 'test.cpp').write_text(code)
++    subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsanitize=address,undefined',
++                    '-I', str(root / 'src/kext'),
++                    str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
++    subprocess.run([str(path / 'test')], check=True)
++
++producer = (root / 'src/kext/RTW88IEEE80211.cpp').read_text()
++assert 'if (handleAwdlBackAction(skb->data, skb->len)) {' in producer
++assert '_awdlBa.report(hdr->addr1, acked, now);' in producer
++assert 'skb->rtw_tx_awdl_ampdu = ampdu;' in producer
++assert 'PE_parse_boot_argn("rtw88awdlampdu"' in producer
++print('PASS: AWDL Block Ack originator (request, spacing, refusal, silence, DELBA, '
++      'report teardown, idle replacement), BACK codecs, QoS classification and A-MPDU descriptor')
+--- a/rtw88-stable/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/rtw88-stable/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -536,7 +536,11 @@
+ 	if (p[0] == 0xd0)
+ 		return !memcmp(p + 24, action, sizeof(action)) &&
+ 		       (p[30] == 0 || p[30] == 3);
+-	return p[0] == 0x08 && !memcmp(p + 24, snap, sizeof(snap));
++	if (p[0] == 0x08)
++		return !memcmp(p + 24, snap, sizeof(snap));
++	/* QoS data inside an AWDL Block Ack agreement: TID 0, normal ack. */
++	return p[0] == 0x88 && skb->len >= 42 && !(p[24] & 0xef) && !p[25] &&
++	       !memcmp(p + 26, snap, sizeof(snap));
+ }
+ 
+ static void rtw_tx_awdl_rate(struct rtw_tx_pkt_info *pkt_info, u8 mbps)
+@@ -565,6 +569,20 @@
+ 	pkt_info->dis_rate_fallback = true;
+ }
+ 
++/* Hardware A-MPDU for AWDL HT frames inside an accepted Block Ack agreement.
++ * Legacy-rate frames of the same agreement are sent singly. */
++static void rtw_tx_awdl_ampdu(struct rtw_tx_pkt_info *pkt_info,
++			      const struct sk_buff *skb)
++{
++	if (!skb->rtw_tx_awdl_ampdu || skb->rtw_tx_awdl_mbps <= 54)
++		return;
++	pkt_info->ampdu_en = true;
++	pkt_info->ampdu_factor = skb->rtw_tx_awdl_agg_num & RTK_TX_MAX_AGG_NUM_MASK;
++	/* 16 us MPDU spacing: the peer's density is not known here, and a
++	 * 1.5 KB MPDU at 144 Mbps already lasts longer than that. */
++	pkt_info->ampdu_density = 7;
++}
++
+ void rtw_tx_pkt_info_update(struct rtw_dev *rtwdev,
+ 			    struct rtw_tx_pkt_info *pkt_info,
+ 			    struct ieee80211_sta *sta,
+@@ -595,8 +613,10 @@
+ 	/* Management otherwise defaults to CCK on channel 6. Direct data without
+ 	 * a peer STA otherwise leaves use_rate clear and inherits AP firmware RA.
+ 	 * Pin only AWDL; infrastructure Wi-Fi retains its normal rate adaptation. */
+-	if (!sta && rtw_tx_is_awdl(skb))
++	if (!sta && rtw_tx_is_awdl(skb)) {
+ 		rtw_tx_awdl_rate(pkt_info, skb->rtw_tx_awdl_mbps);
++		rtw_tx_awdl_ampdu(pkt_info, skb);
++	}
+ 
+ 	bmc = is_broadcast_ether_addr(hdr->addr1) ||
+ 	      is_multicast_ether_addr(hdr->addr1);

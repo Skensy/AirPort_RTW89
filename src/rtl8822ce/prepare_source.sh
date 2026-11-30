@@ -33,6 +33,7 @@ patch -F 0 -p1 < "$patch_dir/tahoe-awdl-queue.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-awdl-flow.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-rtlairlink.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-awdl-ht.patch"
+patch -F 0 -p1 < "$patch_dir/tahoe-awdl-ampdu.patch"
 cp "$patch_dir/../kext/rtw89_scan_ioctl.hpp" Feixiao/src/kext/
 cd "$work"
 touch .prepared
