@@ -39,7 +39,17 @@ argument `rtw88awdlampdu=0` keeps AWDL unaggregated. Telemetry:
 `AWDL_AMPDU_TX`, `AWDL_QOS_TX`, `AWDL_AMPDU_REPORT_OK/FAIL`, `AWDL_BACK_RX`
 and `AWDL_DATA_TX_AGGREGATED`. In the host queue simulation an 8,192-frame
 backlog drains in 3,067 simulated ms instead of 5,017 ms, with 1,156 instead
-of 2,806 PCI notifications. On-device behaviour is not yet measured.
+of 2,806 PCI notifications.
+
+On the same RTL8822CE and iPhone, an 817.5 MB AirDrop upload with d21 took
+about 164 s (driver counters sampled every 2 s, so +/-2 s), about 5.0 MB/s
+(d20: about 3.9 MB/s; d19: 2.17 MB/s). The iPhone accepted the first ADDBA
+request with a 32-frame window and the agreement stayed active for the whole
+transfer. Of 615,379 data frames, 589,937 left in A-MPDUs, with one PCI
+notification per 12.8 frames. The driver recorded 5,240 successful and zero
+failed reports for aggregated frames, no refusal or teardown, and zero HT or
+legacy no-ACK reports. The median rate was about 3,820 frames per second and
+the best 2 s sample reached about 6,140.
 
 Build 2.0.2d20 extends the AWDL unicast rate ladder above 54 Mbps OFDM with
 20 MHz short-GI HT MCS7 (72), MCS13 (115) and MCS15 (144 Mbps). Each tier
