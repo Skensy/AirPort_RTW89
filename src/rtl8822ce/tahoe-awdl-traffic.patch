@@ -1,0 +1,147 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d21 — RTL8822CE AWDL A-MPDU</string>
++	<string>AirPort_RTW88 2.0.2d22 — RTL8822CE AWDL traffic registration</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d21</string>
++	<string>2.0.2d22</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d21</string>
++	<string>2.0.2d22</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -103,7 +103,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d21-awdl-ampdu");
++    setProperty("DriverBuild", "2.0.2d22-awdl-traffic");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1052,6 +1052,14 @@
+         SInt32 ret = 0;
+         if (rtw88TryHostAssociation(this, interface, req, &ret)) return ret;
+     }
++    /* v222: Tahoe's wifip2pd sends AWDL_PEER_TRAFFIC_REGISTRATION as a
++     * 184-byte record. The restored Ventura family only knows the 172-byte
++     * layout and fails it with EIO before apple80211VirtualRequest(), so
++     * Continuity Camera's RemoteCamera registration never succeeds and its
++     * RTP flow over awdl0 is left without a usable path. */
++    if (isSet && virtualInterface &&
++        reqType == APPLE80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION)
++        return bridgeAWDLTrafficRegistration(reqData, len);
+     const bool scanBridge = !virtualInterface &&
+         ((isGet && reqType == APPLE80211_IOC_SCAN_RESULT) ||
+          (isSet && (reqType == APPLE80211_IOC_SCAN_REQ ||
+@@ -1895,7 +1903,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d21)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d22)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/AirportRTW88.hpp
++++ b/Feixiao/src/kext/AirportRTW88.hpp
+@@ -244,7 +244,9 @@
+     IOReturn handleVIRTUAL_IF_DELETE(struct apple80211_virt_if_delete_data *data);
+     SInt32 handleAWDLVirtualRequest(UInt request_type, int request_number,
+                                     IO80211VirtualInterface *interface, void *data);
++    int bridgeAWDLTrafficRegistration(user_addr_t data, uint32_t length);
+     bool ensureAWDLVirtualInterface();
++    uint32_t _awdlTrafficRegistrationsBridged = 0;
+ 
+     apple80211_scan_result _scanResult = {};
+     uint32_t _scanCursor = 0;
+--- a/Feixiao/src/kext/AirportRTW88AWDL.cpp
++++ b/Feixiao/src/kext/AirportRTW88AWDL.cpp
+@@ -265,6 +265,33 @@
+     return result;
+ }
+ 
++/* Acknowledge a host-layout AWDL_PEER_TRAFFIC_REGISTRATION from wifip2pd.
++ * The trailing Tahoe fields are not decoded yet, so the registration does not
++ * touch _peerRegistrations: a misread active flag would pin the scheduler in
++ * active EAW indefinitely. Streaming traffic keeps its own tx/rx hold. The raw
++ * record is published so the layout can be confirmed on hardware. */
++int AirportRTW88::bridgeAWDLTrafficRegistration(user_addr_t data, uint32_t length)
++{
++    static constexpr uint32_t kMaxRecord = 512;
++    if (!data) return EFAULT;
++    if (length < sizeof(apple80211_awdl_peer_traffic_registration) || length > kMaxRecord)
++        return EINVAL;
++    void *record = IOMallocZero(length);
++    if (!record) return ENOMEM;
++    const int error = copyin(data, record, length);
++    if (!error) {
++        ++_awdlTrafficRegistrationsBridged;
++        setProperty("AWDL_TRAFFIC_REG_BRIDGED", (uint64_t)_awdlTrafficRegistrationsBridged, 32);
++        setProperty("AWDL_TRAFFIC_REG_LAST_LENGTH", (uint64_t)length, 32);
++        if (OSData *raw = OSData::withBytes(record, length)) {
++            setProperty("AWDL_TRAFFIC_REG_LAST_RAW", raw);
++            raw->release();
++        }
++    }
++    IOFree(record, length);
++    return error;
++}
++
+ SInt32 AirportRTW88::handleAWDLVirtualRequest(UInt request_type, int request_number,
+                                                IO80211VirtualInterface *interface,
+                                                void *data)
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d21", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d22", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/test_v222_awdl_traffic_registration.py
++++ b/Feixiao/tests/test_v222_awdl_traffic_registration.py
+@@ -0,0 +1,31 @@
++"""Tahoe AWDL_PEER_TRAFFIC_REGISTRATION reaches the driver, not the legacy family."""
++from pathlib import Path
++import re
++
++root = Path(__file__).resolve().parents[1]
++air = (root / 'src/kext/AirportRTW88.cpp').read_text()
++awdl = (root / 'src/kext/AirportRTW88AWDL.cpp').read_text()
++hpp = (root / 'src/kext/AirportRTW88.hpp').read_text()
++
++entry = air.index('SInt32 AirportRTW88::apple80211_ioctl(')
++body = air[entry:air.index('\n}\n', entry)]
++
++dispatch = re.search(r'if \(isSet && virtualInterface &&\s*reqType == APPLE80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION\)\s*'
++                     r'return bridgeAWDLTrafficRegistration\(reqData, len\);', body)
++assert dispatch, 'traffic registration SET on awdl0 must be bridged'
++first_super = body.index('super::apple80211_ioctl(interface, virtualInterface, net, cmd, data);',
++                         body.index('const uint32_t reqType'))
++assert dispatch.start() < first_super, 'bridge must run before the legacy family rejects the 184-byte record'
++assert body.index('const user_addr_t reqData') < dispatch.start(), 'bridge must use the snapshotted wrapper'
++
++assert 'int bridgeAWDLTrafficRegistration(user_addr_t data, uint32_t length);' in hpp
++fn = awdl[awdl.index('int AirportRTW88::bridgeAWDLTrafficRegistration('):]
++fn = fn[:fn.index('\n}\n')]
++assert 'if (!data) return EFAULT;' in fn
++assert 'length < sizeof(apple80211_awdl_peer_traffic_registration) || length > kMaxRecord' in fn
++assert 'kMaxRecord = 512' in fn, 'caller length must stay bounded'
++assert 'IOMallocZero(length)' in fn and 'IOFree(record, length)' in fn
++assert 'copyin(data, record, length)' in fn
++assert 'notePeerTrafficRegistration' not in fn, 'undecoded active flag must not drive the EAW counter'
++assert 'return error;' in fn
++print('PASS: v222 AWDL traffic registration bridge')

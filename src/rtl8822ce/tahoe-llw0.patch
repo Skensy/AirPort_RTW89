@@ -1,0 +1,639 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d22 — RTL8822CE AWDL traffic registration</string>
++	<string>AirPort_RTW88 2.0.2d23 — RTL8822CE llw0 low-latency companion</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d22</string>
++	<string>2.0.2d23</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d22</string>
++	<string>2.0.2d23</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -33,6 +33,12 @@
+ #include <net/if_dl.h>
+ #include <net/if_types.h>
+ #include <netinet/in.h>
++#include <net/if.h>
++#include <net/if_ether.h>
++#include <sys/sockio.h>
++#include <sys/kpi_socket.h>
++#include <kern/clock.h>
++#include <kern/thread_call.h>
+ 
+ #define super IO80211Controller
+ 
+@@ -103,7 +109,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d22-awdl-traffic");
++    setProperty("DriverBuild", "2.0.2d23-llw0");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -471,6 +477,8 @@
+     if (_intrSrc)
+         _intrSrc->disable();
+ 
++    /* llw0 transmits through the awdl0 egress queue: remove it first. */
++    destroyLLWInterface();
+     /* Detach the awdl0-only egress observer before the manager/backend die. */
+     detachAWDLOutputFilter();
+     if (_awdlManager)
+@@ -1903,7 +1911,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d22)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d23)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+@@ -3262,6 +3270,11 @@
+         const uint16_t etherType = ((uint16_t)eth[12] << 8) | eth[13];
+         setProperty("AWDL_DATA_RX_LAST_ETH_HEADER", eth, sizeof(eth));
+         setProperty("AWDL_DATA_RX_LAST_ETHERTYPE", (uint64_t)etherType, 16);
++        /* v223: last unicast IPv6 peer, for llw0 ND of non-EUI-64 targets. */
++        if (etherType == 0x86DD && !(eth[6] & 0x01U)) {
++            memcpy(_llwPeerMac, eth + 6, sizeof(_llwPeerMac));
++            __atomic_store_n(&_llwPeerMacValid, true, __ATOMIC_RELEASE);
++        }
+ 
+         /* AirDrop/Network.framework requires a usable IPv6 neighbor mapping on
+          * awdl0, not just working raw AWDL RX.  Action-frame peer publication
+@@ -3352,7 +3365,13 @@
+ #endif
+     }
+ 
+-    const errno_t inputResult = rtw88InputAWDLEthernet(awdlIfnet, m);
++    /* v223: unicast UDP media belongs to llw0 while it is up. */
++    ifnet_t deliverIfnet = awdlIfnet;
++    if (llwShouldReceive(m, packetLen)) {
++        deliverIfnet = _llwIfnet;
++        __atomic_add_fetch(&_llwRxPackets, 1U, __ATOMIC_RELAXED);
++    }
++    const errno_t inputResult = rtw88InputAWDLEthernet(deliverIfnet, m);
+     (void)ifnet_release(awdlIfnet);
+ 
+     if (_awdlManager) _awdlManager->noteDataRX((uint32_t)inputResult);
+@@ -3363,6 +3382,399 @@
+     setProperty("AWDL_RX_DELIVERY_LAST_LEN", (uint64_t)packetLen, 32);
+ }
+ 
++
++/* ---------------------------------------------------------------------------
++ * v223: llw0 low-latency companion interface.
++ *
++ * Tahoe's Rapport (RPStreamSession) asks CoreUtils for the IPv6 link-local
++ * address and MAC of an UP interface named "llw0".  Without it the media
++ * streams of Continuity Camera are started with no local address, bind the
++ * listener port again and fail with EADDRINUSE.  wifip2pd normally creates
++ * llw0 through APPLE80211_IOC_COMPANION_SKYWALK_IF_CREATE, which the legacy
++ * family does not implement.  Here llw0 is a plain Ethernet ifnet:
++ *   - same MAC as awdl0 (Apple peers report the same PeerMAC for both);
++ *   - TX goes through the awdl0 egress queue, so the radio path is shared;
++ *   - RX: unicast UDP from AWDL (except mDNS) is delivered to llw0 while it
++ *     is up, everything else stays on awdl0;
++ *   - Neighbor Discovery is answered locally: AWDL peers suppress ND, so an
++ *     NS sent on llw0 is turned into a synthetic NA from the peer.
++ * ------------------------------------------------------------------------- */
++namespace {
++struct rtw88_in6_addrlifetime_64 {
++    uint64_t ia6t_expire;
++    uint64_t ia6t_preferred;
++    uint32_t ia6t_vltime;
++    uint32_t ia6t_pltime;
++};
++struct rtw88_in6_aliasreq_64 {
++    char ifra_name[IFNAMSIZ];
++    struct sockaddr_in6 ifra_addr;
++    struct sockaddr_in6 ifra_dstaddr;
++    struct sockaddr_in6 ifra_prefixmask;
++    int ifra_flags;
++    struct rtw88_in6_addrlifetime_64 ifra_lifetime;
++};
++static_assert(sizeof(rtw88_in6_aliasreq_64) == 128, "in6_aliasreq_64 ABI");
++/* Same request numbers IPConfiguration uses (_IOWR('i', 110/130, 128 bytes)). */
++constexpr unsigned long kRTW88SIOCPROTOATTACH_IN6_64 = 0xc080696eUL;
++constexpr unsigned long kRTW88SIOCLL_START_64 = 0xc0806982UL;
++
++constexpr size_t kLLWEthLen = 14;
++constexpr size_t kLLWIPv6Len = 40;
++constexpr uint8_t kLLWProtoUDP = 17;
++constexpr uint8_t kLLWProtoICMPv6 = 58;
++
++static const uint8_t kLLWBroadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++
++static errno_t rtw88LLWOutput(ifnet_t ifp, mbuf_t m)
++{
++    auto *self = static_cast<AirportRTW88 *>(ifnet_softc(ifp));
++    if (!self) {
++        mbuf_freem(m);
++        return ENXIO;
++    }
++    return self->handleLLWOutput(ifp, m);
++}
++
++static errno_t rtw88LLWIoctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++    switch (cmd) {
++    case SIOCSIFFLAGS:
++    case SIOCADDMULTI:
++    case SIOCDELMULTI:
++        return 0;
++    default:
++        return ether_ioctl(ifp, (u_int32_t)cmd, data);
++    }
++}
++
++static void rtw88LLWDetached(ifnet_t ifp)
++{
++    auto *self = static_cast<AirportRTW88 *>(ifnet_softc(ifp));
++    if (self) self->noteLLWDetached();
++}
++
++static void rtw88LLWIPv6Thread(thread_call_param_t p0, thread_call_param_t)
++{
++    static_cast<AirportRTW88 *>(p0)->startLLWIPv6();
++}
++
++static uint16_t rtw88ICMPv6Checksum(const uint8_t *src, const uint8_t *dst,
++                                     const uint8_t *body, uint32_t length)
++{
++    uint32_t sum = 0;
++    for (int i = 0; i < 16; i += 2) {
++        sum += ((uint32_t)src[i] << 8) | src[i + 1];
++        sum += ((uint32_t)dst[i] << 8) | dst[i + 1];
++    }
++    sum += length >> 16;
++    sum += length & 0xffff;
++    sum += kLLWProtoICMPv6;
++    for (uint32_t i = 0; i + 1 < length; i += 2)
++        sum += ((uint32_t)body[i] << 8) | body[i + 1];
++    if (length & 1) sum += (uint32_t)body[length - 1] << 8;
++    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
++    return (uint16_t)~sum;
++}
++
++static bool rtw88LLWIsLinkLocal(const uint8_t *a)
++{
++    return a[0] == 0xfe && (a[1] & 0xc0) == 0x80;
++}
++} // namespace
++
++void AirportRTW88::noteLLWDetached()
++{
++    if (!_llwLock) return;
++    IOLockLock(_llwLock);
++    _llwDetached = true;
++    IOLockWakeup(_llwLock, (event_t)&_llwDetached, false);
++    IOLockUnlock(_llwLock);
++}
++
++void AirportRTW88::ensureLLWInterface()
++{
++    if (__atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE)) return;
++    if (!_llwLock) _llwLock = IOLockAlloc();
++    if (!_llwLock) return;
++    if (_llwIfnet) {
++        setLLWInterfaceUp(true);
++        return;
++    }
++    bool haveMac = false;
++    for (unsigned i = 0; i < 6; ++i) haveMac |= _awdlLocalAddress[i] != 0;
++    if (!haveMac) return;
++
++    static const char kUniqueID[] = "com.rtw88.airport.llw0";
++    struct ifnet_init_params init = {};
++    init.uniqueid = kUniqueID;
++    init.uniqueid_len = sizeof(kUniqueID);
++    init.name = "llw";
++    init.unit = 0;
++    init.family = IFNET_FAMILY_ETHERNET;
++    init.type = IFT_ETHER;
++    init.output = rtw88LLWOutput;
++    init.demux = ether_demux;
++    init.add_proto = ether_add_proto;
++    init.del_proto = ether_del_proto;
++    init.check_multi = ether_check_multi;
++    init.framer = ether_frameout;
++    init.softc = this;
++    init.ioctl = rtw88LLWIoctl;
++    init.detach = rtw88LLWDetached;
++    init.broadcast_addr = kLLWBroadcast;
++    init.broadcast_len = sizeof(kLLWBroadcast);
++
++    ifnet_t ifp = nullptr;
++    errno_t error = ifnet_allocate(&init, &ifp);
++    setProperty("LLW_ALLOCATE_RESULT", (uint64_t)(uint32_t)error, 32);
++    if (error || !ifp) return;
++
++    (void)ifnet_set_mtu(ifp, 1484);
++    (void)ifnet_set_hdrlen(ifp, kLLWEthLen);
++    (void)ifnet_set_addrlen(ifp, 6);
++    (void)ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST,
++                          IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST);
++
++    struct sockaddr_dl sdl = {};
++    sdl.sdl_len = sizeof(sdl);
++    sdl.sdl_family = AF_LINK;
++    sdl.sdl_type = IFT_ETHER;
++    sdl.sdl_alen = 6;
++    memcpy(LLADDR(&sdl), _awdlLocalAddress, 6);
++
++    _llwDetached = false;
++    error = ifnet_attach(ifp, &sdl);
++    setProperty("LLW_ATTACH_RESULT", (uint64_t)(uint32_t)error, 32);
++    if (error) {
++        ifnet_release(ifp);
++        return;
++    }
++    (void)bpf_attach(ifp, DLT_EN10MB, kLLWEthLen, nullptr, nullptr);
++    _llwIfnet = ifp;
++    setProperty("LLW_INTERFACE", "llw0");
++    setLLWInterfaceUp(true);
++
++    /* IPv6 plumbing takes socket and routing locks: keep it off the IO80211
++     * gate. */
++    if (!_llwIPv6Call)
++        _llwIPv6Call = thread_call_allocate(rtw88LLWIPv6Thread, this);
++    if (_llwIPv6Call)
++        thread_call_enter(_llwIPv6Call);
++}
++
++void AirportRTW88::startLLWIPv6()
++{
++    ifnet_t ifp = _llwIfnet;
++    if (!ifp || __atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE)) return;
++
++    char name[IFNAMSIZ] = {};
++    snprintf(name, sizeof(name), "%s%u", ifnet_name(ifp), ifnet_unit(ifp));
++
++    socket_t so = nullptr;
++    errno_t error = sock_socket(PF_INET6, SOCK_DGRAM, 0, nullptr, nullptr, &so);
++    setProperty("LLW_IPV6_SOCKET", (uint64_t)(uint32_t)error, 32);
++    if (error || !so) return;
++
++    /* Through ifioctl, not ifnet_set_flags, so XNU runs if_up(). */
++    struct ifreq ifr = {};
++    strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
++    ifr.ifr_flags = (short)(ifnet_flags(ifp) | IFF_UP);
++    const errno_t up = sock_ioctl(so, SIOCSIFFLAGS, &ifr);
++    setProperty("LLW_IFUP_RESULT", (uint64_t)(uint32_t)up, 32);
++
++    rtw88_in6_aliasreq_64 req = {};
++    strlcpy(req.ifra_name, name, sizeof(req.ifra_name));
++    const errno_t attach = sock_ioctl(so, kRTW88SIOCPROTOATTACH_IN6_64, &req);
++
++    bzero(&req, sizeof(req));
++    strlcpy(req.ifra_name, name, sizeof(req.ifra_name));
++    const errno_t llStart = sock_ioctl(so, kRTW88SIOCLL_START_64, &req);
++    sock_close(so);
++
++    setProperty("LLW_IPV6_ATTACH", (uint64_t)(uint32_t)attach, 32);
++    setProperty("LLW_IPV6_LL_START", (uint64_t)(uint32_t)llStart, 32);
++}
++
++void AirportRTW88::setLLWInterfaceUp(bool up)
++{
++    ifnet_t ifp = _llwIfnet;
++    if (!ifp) return;
++    __atomic_store_n(&_llwUp, up, __ATOMIC_RELEASE);
++    (void)ifnet_set_flags(ifp, up ? (IFF_UP | IFF_RUNNING) : 0, IFF_UP | IFF_RUNNING);
++    setProperty("LLW_UP", up);
++}
++
++void AirportRTW88::destroyLLWInterface()
++{
++    if (_llwIPv6Call) {
++        thread_call_cancel_wait(_llwIPv6Call);
++        thread_call_free(_llwIPv6Call);
++        _llwIPv6Call = nullptr;
++    }
++    ifnet_t ifp = _llwIfnet;
++    if (ifp) {
++        setLLWInterfaceUp(false);
++        if (ifnet_detach(ifp) == 0 && _llwLock) {
++            uint64_t deadline;
++            clock_interval_to_deadline(5, kSecondScale, &deadline);
++            IOLockLock(_llwLock);
++            while (!_llwDetached) {
++                if (IOLockSleepDeadline(_llwLock, (event_t)&_llwDetached, deadline,
++                                        THREAD_UNINT) == THREAD_TIMED_OUT)
++                    break;
++            }
++            IOLockUnlock(_llwLock);
++        }
++        _llwIfnet = nullptr;
++        /* Without the detach callback the softc may still be referenced:
++         * leak the ifnet reference rather than risk a use-after-free. */
++        if (_llwDetached) ifnet_release(ifp);
++    }
++    if (_llwLock && _llwDetached) {
++        IOLockFree(_llwLock);
++        _llwLock = nullptr;
++    }
++}
++
++void AirportRTW88::synthesizeLLWNeighborAdvert(const uint8_t *frame, size_t length)
++{
++    /* frame: Ethernet + IPv6 + ICMPv6 NS (type 135), already validated. */
++    const uint8_t *ip6 = frame + kLLWEthLen;
++    const uint8_t *ns = ip6 + kLLWIPv6Len;
++    if (length < kLLWEthLen + kLLWIPv6Len + 24) return;
++    const uint8_t *nsSrc = ip6 + 8;
++    const uint8_t *target = ns + 8;
++
++    /* DAD (unspecified source) must stay unanswered, or our own address
++     * would be declared duplicate. */
++    bool unspecified = true;
++    for (int i = 0; i < 16; ++i) unspecified &= nsSrc[i] == 0;
++    if (unspecified) return;
++    if (rtw88LLWIsLinkLocal(target) && target[8] == (_awdlLocalAddress[0] ^ 0x02) &&
++        target[9] == _awdlLocalAddress[1] && target[10] == _awdlLocalAddress[2] &&
++        target[13] == _awdlLocalAddress[3] && target[14] == _awdlLocalAddress[4] &&
++        target[15] == _awdlLocalAddress[5])
++        return;
++
++    uint8_t peerMac[6];
++    if (rtw88LLWIsLinkLocal(target) && target[11] == 0xff && target[12] == 0xfe) {
++        peerMac[0] = target[8] ^ 0x02;
++        peerMac[1] = target[9];
++        peerMac[2] = target[10];
++        peerMac[3] = target[13];
++        peerMac[4] = target[14];
++        peerMac[5] = target[15];
++    } else if (__atomic_load_n(&_llwPeerMacValid, __ATOMIC_ACQUIRE)) {
++        memcpy(peerMac, _llwPeerMac, 6);
++    } else {
++        return;
++    }
++
++    constexpr uint32_t naLen = 24 + 8;
++    uint8_t na[kLLWEthLen + kLLWIPv6Len + naLen] = {};
++    memcpy(na, _awdlLocalAddress, 6);
++    memcpy(na + 6, peerMac, 6);
++    na[12] = 0x86;
++    na[13] = 0xdd;
++    uint8_t *oip6 = na + kLLWEthLen;
++    oip6[0] = 0x60;
++    oip6[4] = 0;
++    oip6[5] = naLen;
++    oip6[6] = kLLWProtoICMPv6;
++    oip6[7] = 255;
++    memcpy(oip6 + 8, target, 16);
++    memcpy(oip6 + 24, nsSrc, 16);
++    uint8_t *icmp = oip6 + kLLWIPv6Len;
++    icmp[0] = 136;               /* Neighbor Advertisement */
++    icmp[4] = 0x60;              /* Solicited | Override */
++    memcpy(icmp + 8, target, 16);
++    icmp[24] = 2;                /* Target link-layer address option */
++    icmp[25] = 1;
++    memcpy(icmp + 26, peerMac, 6);
++    const uint16_t sum = rtw88ICMPv6Checksum(oip6 + 8, oip6 + 24, icmp, naLen);
++    icmp[2] = (uint8_t)(sum >> 8);
++    icmp[3] = (uint8_t)sum;
++
++    ifnet_t ifp = _llwIfnet;
++    if (!ifp) return;
++    mbuf_t m = allocatePacket(sizeof(na));
++    if (!m) return;
++    if (mbuf_copyback(m, 0, sizeof(na), na, MBUF_DONTWAIT) != 0) {
++        mbuf_freem(m);
++        return;
++    }
++    mbuf_pkthdr_setlen(m, sizeof(na));
++    if (rtw88InputAWDLEthernet(ifp, m) == 0)
++        __atomic_add_fetch(&_llwNASynthesized, 1U, __ATOMIC_RELAXED);
++}
++
++errno_t AirportRTW88::handleLLWOutput(ifnet_t interface, mbuf_t m)
++{
++    if (!m) return 0;
++    const size_t len = mbuf_pkthdr_len(m);
++    if (__atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE) || !_awdlManager ||
++        !__atomic_load_n(&_llwUp, __ATOMIC_ACQUIRE) || len <= kLLWEthLen || len > 4096) {
++        __atomic_add_fetch(&_llwTxDropped, 1U, __ATOMIC_RELAXED);
++        mbuf_freem(m);
++        return 0;
++    }
++
++    uint8_t head[kLLWEthLen + kLLWIPv6Len + 24] = {};
++    const size_t headLen = len < sizeof(head) ? len : sizeof(head);
++    if (mbuf_copydata(m, 0, headLen, head) != 0) {
++        __atomic_add_fetch(&_llwTxDropped, 1U, __ATOMIC_RELAXED);
++        mbuf_freem(m);
++        return 0;
++    }
++    const uint16_t etherType = ((uint16_t)head[12] << 8) | head[13];
++    if (etherType == 0x86dd && headLen >= kLLWEthLen + kLLWIPv6Len) {
++        const uint8_t next = head[kLLWEthLen + 6];
++        /* Hop-by-hop carries MLD; RS/RA/NS/NA/redirect and MLD stay local. */
++        if (next == 0) {
++            __atomic_add_fetch(&_llwTxNDHandled, 1U, __ATOMIC_RELAXED);
++            mbuf_freem(m);
++            return 0;
++        }
++        if (next == kLLWProtoICMPv6 && headLen > kLLWEthLen + kLLWIPv6Len) {
++            const uint8_t type = head[kLLWEthLen + kLLWIPv6Len];
++            if (type == 135 && headLen >= kLLWEthLen + kLLWIPv6Len + 24)
++                synthesizeLLWNeighborAdvert(head, headLen);
++            if ((type >= 130 && type <= 137) || type == 143) {
++                __atomic_add_fetch(&_llwTxNDHandled, 1U, __ATOMIC_RELAXED);
++                mbuf_freem(m);
++                return 0;
++            }
++        }
++    }
++
++    bpf_tap_out(interface, DLT_EN10MB, m, nullptr, 0);
++    const int error = _awdlManager->enqueueFilterData(m);
++    if (error) {
++        __atomic_add_fetch(&_llwTxDropped, 1U, __ATOMIC_RELAXED);
++        mbuf_freem(m);
++        return 0;
++    }
++    __atomic_add_fetch(&_llwTxPackets, 1U, __ATOMIC_RELAXED);
++    return 0;
++}
++
++bool AirportRTW88::llwShouldReceive(mbuf_t m, size_t length)
++{
++    if (!_llwIfnet || !__atomic_load_n(&_llwUp, __ATOMIC_ACQUIRE)) return false;
++    if (length < kLLWEthLen + kLLWIPv6Len + 8) return false;
++    uint8_t head[kLLWEthLen + kLLWIPv6Len + 8];
++    if (mbuf_copydata(m, 0, sizeof(head), head) != 0) return false;
++    if (head[0] & 0x01) return false;                    /* L2 multicast */
++    if (head[12] != 0x86 || head[13] != 0xdd) return false;
++    const uint8_t *ip6 = head + kLLWEthLen;
++    if ((ip6[0] >> 4) != 6 || ip6[24] == 0xff) return false;
++    if (ip6[6] != kLLWProtoUDP) return false;
++    const uint8_t *udp = ip6 + kLLWIPv6Len;
++    const uint16_t srcPort = ((uint16_t)udp[0] << 8) | udp[1];
++    const uint16_t dstPort = ((uint16_t)udp[2] << 8) | udp[3];
++    return srcPort != 5353 && dstPort != 5353;
++}
+ 
+ IOWorkLoop *AirportRTW88::getRxWorkLoop()
+ {
+--- a/Feixiao/src/kext/AirportRTW88.hpp
++++ b/Feixiao/src/kext/AirportRTW88.hpp
+@@ -15,6 +15,7 @@
+ #include <IOKit/80211/IO80211Controller.h>
+ #include <IOKit/80211/IO80211Interface.h>
+ #include <IOKit/80211/IO80211VirtualInterface.h>
++#include <kern/thread_call.h>
+ #include <IOKit/80211/IO80211P2PInterface.h>
+ #include <IOKit/pci/IOPCIDevice.h>
+ #include <IOKit/IOInterruptEventSource.h>
+@@ -188,6 +189,18 @@
+     void detachAWDLOutputFilter();
+     errno_t handleAWDLOutput(ifnet_t interface, protocol_family_t protocol, mbuf_t m);
+ 
++    /* v223: llw0, the low-latency companion of awdl0.  Tahoe's Rapport only
++     * starts UDP media streams with a local address when an UP interface
++     * named llw0 carries an IPv6 link-local address.  Apple builds it as a
++     * Skywalk companion netif, which the legacy family cannot create; this is
++     * a plain Ethernet ifnet sharing the AWDL MAC and radio datapath. */
++    void ensureLLWInterface();
++    void setLLWInterfaceUp(bool up);
++    void destroyLLWInterface();
++    void startLLWIPv6();
++    errno_t handleLLWOutput(ifnet_t interface, mbuf_t m);
++    void noteLLWDetached();
++
+     /* Puros virtuales de IO80211Controller que hay que implementar si o si
+      * para que la clase no quede abstracta (encontrados por el compilador,
+      * no los tenia contemplados en el primer intento). */
+@@ -247,6 +260,21 @@
+     int bridgeAWDLTrafficRegistration(user_addr_t data, uint32_t length);
+     bool ensureAWDLVirtualInterface();
+     uint32_t _awdlTrafficRegistrationsBridged = 0;
++
++    bool llwShouldReceive(mbuf_t m, size_t length);
++    void synthesizeLLWNeighborAdvert(const uint8_t *frame, size_t length);
++    ifnet_t _llwIfnet = nullptr;
++    IOLock *_llwLock = nullptr;
++    thread_call_t _llwIPv6Call = nullptr;
++    volatile bool _llwUp = false;
++    volatile bool _llwDetached = false;
++    uint8_t _llwPeerMac[6] = {};
++    volatile bool _llwPeerMacValid = false;
++    uint32_t _llwTxPackets = 0;
++    uint32_t _llwTxDropped = 0;
++    uint32_t _llwTxNDHandled = 0;
++    uint32_t _llwRxPackets = 0;
++    uint32_t _llwNASynthesized = 0;
+ 
+     apple80211_scan_result _scanResult = {};
+     uint32_t _scanCursor = 0;
+--- a/Feixiao/src/kext/AirportRTW88AWDL.cpp
++++ b/Feixiao/src/kext/AirportRTW88AWDL.cpp
+@@ -209,6 +209,9 @@
+         /* Non-fatal: the output filter is an AWDL data-path accelerator only.
+          * If the KPI is unavailable, the legacy dequeue fallback remains. */
+         (void)attachAWDLOutputFilter(interface);
++        /* v223: llw0 rides on the awdl0 egress queue, so only with it. */
++        if (_awdlOutputFilterAttached)
++            ensureLLWInterface();
+     }
+ 
+ #if __IO80211_TARGET >= __MAC_13_0
+@@ -230,8 +233,10 @@
+ 
+     /* The interface-filter reference belongs to the live awdl0 ifnet. Detach
+      * it before IO80211 is allowed to tear that interface down. */
+-    if (role == APPLE80211_VIF_AWDL)
++    if (role == APPLE80211_VIF_AWDL) {
++        setLLWInterfaceUp(false);
+         detachAWDLOutputFilter();
++    }
+ 
+     /* Match AirportItlwm: let IO80211 tear the VIF down first, then publish
+      * link-down only after the superclass accepted the transition. */
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d22", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d23", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/test_v223_llw0.py
++++ b/Feixiao/tests/test_v223_llw0.py
+@@ -0,0 +1,62 @@
++"""llw0: low-latency companion of awdl0 for Rapport UDP media streams."""
++from pathlib import Path
++import re
++
++root = Path(__file__).resolve().parents[1]
++air = (root / 'src/kext/AirportRTW88.cpp').read_text()
++awdl = (root / 'src/kext/AirportRTW88AWDL.cpp').read_text()
++hpp = (root / 'src/kext/AirportRTW88.hpp').read_text()
++
++
++def body(text, signature):
++    start = text.index(signature)
++    return text[start:text.index('\n}\n', start)]
++
++
++# Rapport looks the interface up by this exact name (CUGetInterfaceAddresses).
++ensure = body(air, 'void AirportRTW88::ensureLLWInterface()')
++assert 'init.name = "llw";' in ensure and 'init.unit = 0;' in ensure
++assert 'memcpy(LLADDR(&sdl), _awdlLocalAddress, 6);' in ensure, 'llw0 shares the AWDL MAC'
++assert 'if (!haveMac) return;' in ensure
++assert 'thread_call_enter(_llwIPv6Call)' in ensure, 'IPv6 plumbing must leave the IO80211 gate'
++
++# The IPv6 ioctls are the 128-byte in6_aliasreq_64 variants used by IPConfiguration.
++assert 'static_assert(sizeof(rtw88_in6_aliasreq_64) == 128' in air
++assert '0xc080696eUL' in air and '0xc0806982UL' in air
++ipv6 = body(air, 'void AirportRTW88::startLLWIPv6()')
++assert ipv6.index('SIOCSIFFLAGS') < ipv6.index('kRTW88SIOCPROTOATTACH_IN6_64') < ipv6.index('kRTW88SIOCLL_START_64')
++assert 'sock_close(so);' in ipv6
++
++# TX consumes every mbuf and never forwards ND/MLD to the air.
++tx = body(air, 'errno_t AirportRTW88::handleLLWOutput(')
++assert tx.count('mbuf_freem(m);') >= 4
++assert 'enqueueFilterData(m)' in tx
++assert 'type == 135' in tx and 'synthesizeLLWNeighborAdvert' in tx
++assert '(type >= 130 && type <= 137) || type == 143' in tx
++
++# Synthetic NA: DAD and our own address stay unanswered.
++na = body(air, 'void AirportRTW88::synthesizeLLWNeighborAdvert(')
++assert 'if (unspecified) return;' in na
++assert 'icmp[0] = 136;' in na and 'icmp[4] = 0x60;' in na
++assert 'oip6[7] = 255;' in na, 'ND requires hop limit 255'
++
++# RX: only unicast non-mDNS UDP moves to llw0.
++rx = body(air, 'bool AirportRTW88::llwShouldReceive(')
++assert 'ip6[6] != kLLWProtoUDP' in rx and '5353' in rx and 'head[0] & 0x01' in rx
++inject = body(air, 'void AirportRTW88::injectRxAWDLFrame(mbuf_t m)')
++assert re.search(r'if \(llwShouldReceive\(m, packetLen\)\) \{\s*deliverIfnet = _llwIfnet;', inject)
++assert 'rtw88InputAWDLEthernet(deliverIfnet, m)' in inject
++
++# Lifecycle: created with the awdl0 egress filter, removed before it.
++enable = body(awdl, 'SInt32 AirportRTW88::enableVirtualInterface(')
++assert enable.index('attachAWDLOutputFilter(interface)') < enable.index('ensureLLWInterface()')
++disable = body(awdl, 'SInt32 AirportRTW88::disableVirtualInterface(')
++assert disable.index('setLLWInterfaceUp(false)') < disable.index('detachAWDLOutputFilter()')
++teardown = body(air, 'void AirportRTW88::teardown()')
++assert teardown.index('destroyLLWInterface()') < teardown.index('detachAWDLOutputFilter()')
++destroy = body(air, 'void AirportRTW88::destroyLLWInterface()')
++assert 'thread_call_cancel_wait(_llwIPv6Call)' in destroy
++assert 'if (_llwDetached) ifnet_release(ifp);' in destroy
++
++assert 'errno_t handleLLWOutput(ifnet_t interface, mbuf_t m);' in hpp
++print('PASS: v223 llw0 companion interface')

@@ -28,6 +28,10 @@ python3 tests/test_v211_awdl_bsd_input.py
 python3 tests/test_v217_awdl_multicast_queue.py
 python3 tests/test_v44_awdl_rate.py
 python3 tests/test_v221_awdl_ampdu.py
+python3 tests/test_v222_awdl_traffic_registration.py
+python3 tests/test_v223_llw0.py
+python3 tests/test_v224_llw0_reuseport.py
+python3 tests/test_v225_llw0_sftrace.py
 python3 tests/test_v213_awdl_integrated.py
 make airport "CC=xcrun clang -ffile-prefix-map=$work=." "CXX=xcrun clang++ -ffile-prefix-map=$work=."
 bundle=build/out/AirPort_RTW88.kext

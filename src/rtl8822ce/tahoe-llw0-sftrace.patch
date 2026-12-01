@@ -1,0 +1,172 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d24 — RTL8822CE llw0 ULA route and reuseport</string>
++	<string>AirPort_RTW88 2.0.2d25 — RTL8822CE llw0 reuseport trace</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d24</string>
++	<string>2.0.2d25</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d24</string>
++	<string>2.0.2d25</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -112,7 +112,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d24-llw0-reuseport");
++    setProperty("DriverBuild", "2.0.2d25-llw0-sftrace");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1914,7 +1914,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d24)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d25)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+@@ -3495,13 +3495,44 @@
+ static AirportRTW88 *gLLWFilterOwner = nullptr;
+ static const char kLLWFilterProcess[] = "ContinuityCaptur"; /* p_comm, 16 */
+ 
+-static errno_t rtw88LLWFilterAttach(void **cookie, socket_t)
++/* v225: counters published as LLW_SF_STATS so a failed session shows
++ * whether the filter attached to ContinuityCaptureAgent's sockets and what
++ * SO_REUSEPORT read back as. */
++enum { kLLWSfAttach = 0, kLLWSfBind = 1, kLLWSfConnect = 2 };
++static SInt32 gLLWSfSeen = 0;
++static SInt32 gLLWSfCount[3] = {};
++static SInt32 gLLWSfSetErrors = 0;
++
++static void rtw88LLWSetReusePort(socket_t so, int kind)
+ {
++    int on = 1;
++    const errno_t err = sock_setsockopt(so, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
++    if (err) OSIncrementAtomic(&gLLWSfSetErrors);
++    int readback = -1;
++    int len = sizeof(readback);
++    if (sock_getsockopt(so, SOL_SOCKET, SO_REUSEPORT, &readback, &len) != 0) readback = -2;
++    struct sockaddr_in6 local = {};
++    uint16_t lport = 0;
++    if (sock_getsockname(so, (struct sockaddr *)&local, sizeof(local)) == 0 &&
++        local.sin6_family == AF_INET6)
++        lport = ntohs(local.sin6_port);
++    const SInt32 n = OSIncrementAtomic(&gLLWSfCount[kind]) + 1;
++    if (gLLWFilterOwner)
++        gLLWFilterOwner->noteLLWFilterEvent(kind, n, err, readback, lport,
++                                            (uint32_t)gLLWSfSeen, (uint32_t)gLLWSfSetErrors);
++}
++
++static errno_t rtw88LLWFilterAttach(void **cookie, socket_t so)
++{
++    OSIncrementAtomic(&gLLWSfSeen);
+     char name[32] = {};
+     proc_selfname(name, sizeof(name));
+     if (strncmp(name, kLLWFilterProcess, sizeof(kLLWFilterProcess) - 1) != 0)
+         return ENOTSUP; /* not attached: the socket is untouched */
+     *cookie = nullptr;
++    /* The socket is unlocked during sf_attach and the PCB already exists,
++     * so the option is in place even if a later bind skips sf_bind. */
++    rtw88LLWSetReusePort(so, kLLWSfAttach);
+     return 0;
+ }
+ 
+@@ -3509,21 +3540,15 @@
+ {
+ }
+ 
+-static void rtw88LLWSetReusePort(socket_t so)
+-{
+-    int on = 1;
+-    (void)sock_setsockopt(so, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+-}
+-
+ static errno_t rtw88LLWFilterBind(void *, socket_t so, const struct sockaddr *)
+ {
+-    rtw88LLWSetReusePort(so);
++    rtw88LLWSetReusePort(so, kLLWSfBind);
+     return 0;
+ }
+ 
+ static errno_t rtw88LLWFilterConnectOut(void *, socket_t so, const struct sockaddr *)
+ {
+-    rtw88LLWSetReusePort(so);
++    rtw88LLWSetReusePort(so, kLLWSfConnect);
+     return 0;
+ }
+ 
+@@ -3540,6 +3565,16 @@
+     _llwFilterUnregistered = true;
+     IOLockWakeup(_llwLock, (event_t)&_llwFilterUnregistered, false);
+     IOLockUnlock(_llwLock);
++}
++
++void AirportRTW88::noteLLWFilterEvent(int kind, int32_t count, int error, int readback,
++                                      uint16_t lport, uint32_t seen, uint32_t setErrors)
++{
++    static const char *const kinds[] = {"attach", "bind", "connect"};
++    char buf[160];
++    snprintf(buf, sizeof(buf), "%s#%d err=%d reuseport=%d lport=%u seen=%u seterr=%u",
++             kinds[kind], (int)count, error, readback, (unsigned)lport, seen, setErrors);
++    setProperty(kind == 0 ? "LLW_SF_ATTACH" : kind == 1 ? "LLW_SF_BIND" : "LLW_SF_CONNECT", buf);
+ }
+ 
+ void AirportRTW88::registerLLWSocketFilter()
+--- a/Feixiao/src/kext/AirportRTW88.hpp
++++ b/Feixiao/src/kext/AirportRTW88.hpp
+@@ -201,6 +201,8 @@
+     errno_t handleLLWOutput(ifnet_t interface, mbuf_t m);
+     void noteLLWDetached();
+     void noteLLWFilterUnregistered();
++    void noteLLWFilterEvent(int kind, int32_t count, int error, int readback,
++                            uint16_t lport, uint32_t seen, uint32_t setErrors);
+ 
+     /* Puros virtuales de IO80211Controller que hay que implementar si o si
+      * para que la clase no quede abstracta (encontrados por el compilador,
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d24", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d25", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/test_v225_llw0_sftrace.py
++++ b/Feixiao/tests/test_v225_llw0_sftrace.py
+@@ -0,0 +1,21 @@
++"""llw0: SO_REUSEPORT set at socket attach, filter telemetry published."""
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++air = (root / 'src/kext/AirportRTW88.cpp').read_text()
++
++
++def body(signature):
++    start = air.index(signature)
++    return air[start:air.index('\n}\n', start)]
++
++
++attach = body('static errno_t rtw88LLWFilterAttach(')
++assert attach.index('return ENOTSUP;') < attach.index('rtw88LLWSetReusePort(so, kLLWSfAttach)')
++setter = body('static void rtw88LLWSetReusePort(')
++assert 'sock_getsockopt(so, SOL_SOCKET, SO_REUSEPORT' in setter
++assert 'noteLLWFilterEvent(' in setter and 'if (gLLWFilterOwner)' in setter
++assert 'rtw88LLWSetReusePort(so, kLLWSfBind)' in body('static errno_t rtw88LLWFilterBind(')
++assert 'rtw88LLWSetReusePort(so, kLLWSfConnect)' in body('static errno_t rtw88LLWFilterConnectOut(')
++assert '"LLW_SF_ATTACH"' in body('void AirportRTW88::noteLLWFilterEvent(')
++print('PASS: v225 llw0 reuseport filter trace')
