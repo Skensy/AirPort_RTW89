@@ -38,6 +38,7 @@ patch -F 0 -p1 < "$patch_dir/tahoe-awdl-traffic.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-llw0.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-llw0-reuseport.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-llw0-sftrace.patch"
+patch -F 0 -p1 < "$patch_dir/tahoe-wifi-speed.patch"
 cp "$patch_dir/../kext/rtw89_scan_ioctl.hpp" Feixiao/src/kext/
 cd "$work"
 touch .prepared

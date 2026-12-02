@@ -1,0 +1,678 @@
+--- a/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
++++ b/Feixiao/AirPort_RTW88.kext/Contents/Info.plist
+@@ -15,13 +15,13 @@
+ 	<key>CFBundleDisplayName</key>
+ 	<string>AirPort_RTW88 for RTL88xx</string>
+ 	<key>CFBundleGetInfoString</key>
+-	<string>AirPort_RTW88 2.0.2d25 — RTL8822CE llw0 reuseport trace</string>
++	<string>AirPort_RTW88 2.0.2d26 — RTL8822CE station Wi-Fi speed</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>2.0.2d25</string>
++	<string>2.0.2d26</string>
+ 	<key>CFBundleVersion</key>
+-	<string>2.0.2d25</string>
++	<string>2.0.2d26</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+--- a/Feixiao/Makefile
++++ b/Feixiao/Makefile
+@@ -54,6 +54,7 @@
+ 
+ KEXT_FLAGS   := -fno-exceptions -fno-rtti \
+                 -fno-stack-protector -mkernel \
++                -O2 -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks \
+                 -MMD -MP \
+                 $(ARCH) $(MINOS) \
+                 -isysroot $(SDK) \
+--- a/Feixiao/src/compat/linux/pci.h
++++ b/Feixiao/src/compat/linux/pci.h
+@@ -178,26 +178,35 @@
+ /* MMIO accessors — mapped to the memory window */
+ static inline u8 readb(const volatile void __iomem *addr)
+ {
+-    return *(volatile u8 *)addr;
++    u8 val = *(volatile u8 *)addr;
++    __asm__ volatile("" ::: "memory"); /* no DMA reads above the MMIO read */
++    return val;
+ }
+ static inline u16 readw(const volatile void __iomem *addr)
+ {
+-    return *(volatile u16 *)addr;
++    u16 val = *(volatile u16 *)addr;
++    __asm__ volatile("" ::: "memory"); /* no DMA reads above the MMIO read */
++    return val;
+ }
+ static inline u32 readl(const volatile void __iomem *addr)
+ {
+-    return *(volatile u32 *)addr;
++    u32 val = *(volatile u32 *)addr;
++    __asm__ volatile("" ::: "memory"); /* no DMA reads above the MMIO read */
++    return val;
+ }
+ static inline void writeb(u8 val, volatile void __iomem *addr)
+ {
++    __asm__ volatile("" ::: "memory"); /* no DMA writes below the doorbell */
+     *(volatile u8 *)addr = val;
+ }
+ static inline void writew(u16 val, volatile void __iomem *addr)
+ {
++    __asm__ volatile("" ::: "memory"); /* no DMA writes below the doorbell */
+     *(volatile u16 *)addr = val;
+ }
+ static inline void writel(u32 val, volatile void __iomem *addr)
+ {
++    __asm__ volatile("" ::: "memory"); /* no DMA writes below the doorbell */
+     *(volatile u32 *)addr = val;
+ }
+ 
+--- a/Feixiao/src/compat/linux/skbuff.h
++++ b/Feixiao/src/compat/linux/skbuff.h
+@@ -27,8 +27,10 @@
+     u16       queue_mapping;  /* AC index — selects the hw TX ring (ac_to_hwq) */
+     u32       ip_summed;
+ 
+-    /* Control block — 48 bytes, used by IEEE80211/driver for private data */
+-    char      cb[64] __attribute__((aligned(8)));
++    /* Holds struct ieee80211_tx_info (checked in mac80211.h). This port's
++     * info is larger than the 48/64 bytes Linux uses, and the old size let
++     * status_driver_data and control.sta overwrite the list links below. */
++    char      cb[128] __attribute__((aligned(8)));
+ 
+     struct list_head list;
+ 
+@@ -65,6 +67,8 @@
+     u64        rtw_tx_awdl_sent_us;
+     /* AWDL unicast inside an active Block Ack agreement at an HT rate. */
+     bool       rtw_tx_awdl_ampdu;
++    /* Frame was copied to its ring's preallocated DMA slot: nothing to unmap. */
++    bool       rtw_tx_dma_slot;
+     u8         rtw_tx_awdl_agg_num;
+ };
+ 
+--- a/Feixiao/src/compat/net/mac80211.h
++++ b/Feixiao/src/compat/net/mac80211.h
+@@ -613,6 +613,13 @@
+ {
+     return (struct ieee80211_tx_info *)skb->cb;
+ }
++#ifdef __cplusplus
++static_assert(sizeof(struct ieee80211_tx_info) <= sizeof(((struct sk_buff *)0)->cb),
++              "ieee80211_tx_info must fit sk_buff::cb");
++#else
++_Static_assert(sizeof(struct ieee80211_tx_info) <= sizeof(((struct sk_buff *)0)->cb),
++               "ieee80211_tx_info must fit sk_buff::cb");
++#endif
+ 
+ /* ------------------------------------------------------------------ */
+ /*  TX queue                                                            */
+--- a/Feixiao/src/compat/rtw88_compat.c
++++ b/Feixiao/src/compat/rtw88_compat.c
+@@ -496,6 +496,45 @@
+         queue_work(g_datapath_wq, &g_irq_work);
+ }
+ 
++/* RX reorder timeout. Frames it releases must come from the same ordered
++ * queue as NAPI delivery, or they overtake or trail frames being delivered. */
++static struct work_struct g_reorder_work;
++static void (*g_reorder_fn)(void *);
++static void *g_reorder_ctx;
++static bool g_reorder_initialized;
++
++static void rtw88_reorder_work_fn(struct work_struct *work)
++{
++    (void)work;
++    if (g_reorder_fn)
++        g_reorder_fn(g_reorder_ctx);
++}
++
++void rtw88_set_reorder_work(void (*fn)(void *), void *ctx)
++{
++    if (!g_reorder_initialized) {
++        INIT_WORK(&g_reorder_work, rtw88_reorder_work_fn);
++        g_reorder_initialized = true;
++    }
++    g_reorder_ctx = ctx;
++    g_reorder_fn = fn;
++}
++
++void rtw88_queue_reorder_work(void)
++{
++    if (g_reorder_initialized && g_datapath_wq)
++        queue_work(g_datapath_wq, &g_reorder_work);
++}
++
++void rtw88_cancel_reorder_work(void *ctx)
++{
++    if (!g_reorder_initialized || g_reorder_ctx != ctx)
++        return;
++    g_reorder_fn = NULL;
++    cancel_work_sync(&g_reorder_work);
++    g_reorder_ctx = NULL;
++}
++
+ void rtw88_synchronize_irq(void)
+ {
+     if (g_irq_work_initialized)
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -112,7 +112,7 @@
+ 
+ bool AirportRTW88::start(IOService *provider)
+ {
+-    setProperty("DriverBuild", "2.0.2d25-llw0-sftrace");
++    setProperty("DriverBuild", "2.0.2d26-wifi-speed");
+     setProperty("STA_V19_DARWIN_ENOTSUP_FIX", kOSBooleanTrue);
+     setProperty("STA_V20_POWERSAVE_PREFLIGHT_FIX", kOSBooleanTrue);
+     IOLog("AirportRTW88: start\n");
+@@ -1914,7 +1914,7 @@
+         if (request_number == APPLE80211_IOC_DRIVER_VERSION) {
+             char label[sizeof(d->string)] = {};
+             strlcpy(label, chip, sizeof(label));
+-            strlcat(label, " (AirPort_RTW88 2.0.2d25)", sizeof(label));
++            strlcat(label, " (AirPort_RTW88 2.0.2d26)", sizeof(label));
+             d->string_len = (uint16_t)strlcpy(d->string, label, sizeof(d->string));
+         } else {
+             d->string_len = (uint16_t)strlcpy(d->string, chip, sizeof(d->string));
+--- a/Feixiao/src/kext/RTW88AWDLManager.cpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.cpp
+@@ -360,6 +360,22 @@
+     sequence.channel[10] = ch5;
+ }
+ 
++/* Associated on a social channel with no peer around: that channel already
++ * covers AWDL discovery, so leaving it costs station airtime for little. Keep
++ * the advertised shape but park every slot at home, and spend single EAWs on
++ * the other social channels: channel 6 in two sweeps of eight and the other
++ * 5 GHz channel in one, or only channel 6 once per eight under load. */
++void RTW88AWDLManager::buildHomeDiscoverySequence(RTW88AWDL::Sequence &sequence, uint8_t home, bool busy)
++{
++    buildLocalDiscoverySequence(sequence, home);
++    const uint32_t phase = _homeSweepPhase++ & 7;
++    if (phase != 0 && (busy || phase != 4))
++        sequence.channel[8] = home;
++    const uint8_t other = home == 44 ? 149 : 44;
++    if (!busy && phase == 2 && _backend->supportsAWDLChannel(other))
++        sequence.channel[8] = other;
++}
++
+ void RTW88AWDLManager::invalidatePeerSyncState(uint64_t now)
+ {
+     bzero(_peers, sizeof(_peers));
+@@ -1467,6 +1483,7 @@
+     _owner->setProperty("AWDL_WINDOW_SKIPS", (uint64_t)_windowSkips, 32);
+     _owner->setProperty("AWDL_DISCOVERY_CHANNEL", (uint64_t)_discoveryChannel, 32);
+     _owner->setProperty("AWDL_SOCIAL_SWEEPS", (uint64_t)_socialSweeps, 32);
++    _owner->setProperty("AWDL_HOME_SWEEPS", (uint64_t)_homeSweeps, 32);
+     _owner->setProperty("AWDL_SYNC_PEER_SEQUENCE_ACTIVE",
+                         _syncPeerSequenceActive ? kOSBooleanTrue : kOSBooleanFalse);
+     _owner->setProperty("AWDL_SYNC_PEER_SEQUENCE_ADOPTIONS",
+@@ -1582,8 +1599,20 @@
+         if (!_nextSocialSweepUS) {
+             _nextSocialSweepUS = now + 1000000ULL;
+         } else if (now >= _nextSocialSweepUS) {
++            const uint8_t home = _backend->staSocialChannelForAWDL();
++            const uint32_t frames = _backend->staDataFrames();
++            const bool busy = frames - _lastStaDataFrames > 200;
++            _lastStaDataFrames = frames;
+             uint8_t next5 = 0;
+-            if (_discoveryChannel == 149 && _backend->supportsAWDLChannel(44))
++            if (home) {
++                /* next5 stays 0: the rotation below is for other home channels. */
++                _discoveryChannel = home;
++                _discoverySocialIndex = (uint8_t)socialIndex(home);
++                buildHomeDiscoverySequence(_action.sequence, home, busy);
++                _lastMIFEAWValid = false;
++                _nextPSFUS = 0;
++                ++_homeSweeps;
++            } else if (_discoveryChannel == 149 && _backend->supportsAWDLChannel(44))
+                 next5 = 44;
+             else if (_discoveryChannel == 44 && _backend->supportsAWDLChannel(149))
+                 next5 = 149;
+@@ -1599,7 +1628,8 @@
+                 _nextPSFUS = 0;
+                 ++_socialSweeps;
+             }
+-            _nextSocialSweepUS = now + 1000000ULL;
++            /* A home sweep lasts one 16-slot sequence so no slot is cut off. */
++            _nextSocialSweepUS = now + (home ? 1048576ULL : 1000000ULL);
+         }
+     } else {
+         _nextSocialSweepUS = 0;
+--- a/Feixiao/src/kext/RTW88AWDLManager.hpp
++++ b/Feixiao/src/kext/RTW88AWDLManager.hpp
+@@ -225,6 +225,10 @@
+     bool _syncPeerSequenceActive = false;
+     uint8_t _syncPeerMac[6] = {};
+     uint64_t _nextSocialSweepUS = 0;
++    uint32_t _homeSweepPhase = 0;
++    uint32_t _lastStaDataFrames = 0;
++    uint32_t _homeSweeps = 0;
++    void buildHomeDiscoverySequence(RTW88AWDL::Sequence &sequence, uint8_t home, bool busy);
+     uint8_t _discoverySocialIndex = 0;
+     uint8_t _discoveryChannel = 6;
+     uint8_t _observedMasterChannel = 0;
+--- a/Feixiao/src/kext/RTW88IEEE80211.cpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.cpp
+@@ -33,6 +33,9 @@
+ int rtw88_awdl_queue_skb(struct rtw_dev *rtwdev, struct sk_buff *skb);
+ void rtw88_awdl_kick_tx(struct rtw_dev *rtwdev);
+ u32 rtw88_tx_report_pending(struct rtw_dev *rtwdev);
++void rtw88_set_reorder_work(void (*fn)(void *), void *ctx);
++void rtw88_queue_reorder_work(void);
++void rtw88_cancel_reorder_work(void *ctx);
+ void rtw88_macos_rx_crc(struct rtw_dev *rtwdev, bool reset, u32 *out);
+ void rtw88_tx_report_diag_snapshot(struct rtw_dev *rtwdev,
+         uint32_t *enabled, uint32_t *enqueued, uint32_t *queue_depth,
+@@ -577,6 +580,10 @@
+         uint32_t ampdu = 1;
+         if (PE_parse_boot_argn("rtw88awdlampdu", &ampdu, sizeof(ampdu)) && !ampdu)
+             _awdlAmpduDisabled = true;
++        /* rtw88awdlhome=0 restores the unconditional 44/149/6 discovery hop. */
++        uint32_t home = 1;
++        if (PE_parse_boot_argn("rtw88awdlhome", &home, sizeof(home)) && !home)
++            _awdlHomeDisabled = true;
+     }
+     _connectTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::connectTCFn,
+                                        (thread_call_param_t)this);
+@@ -600,9 +607,9 @@
+         &RTW88IEEE80211::timerFired);
+     if (!_timer) return false;
+     if (_wl->addEventSource(_timer) != kIOReturnSuccess) return false;
+-    /* RX A-MPDU reorder: lock + hole-flush timer.  The timer lives on the
+-     * RX/interrupt workloop (not _wl) so reorder-released frames and normal RX
+-     * frames are delivered from the same thread — injectRxFrame's queue+
++    /* RX A-MPDU reorder: lock + hole-flush timer.  The timer only queues
++     * the flush on the NAPI work queue, so reorder-released frames and normal
++     * RX frames are delivered from the same thread — injectRxFrame's queue+
+      * flush is not safe against concurrent callers. */
+     _rxBaLock = IOLockAlloc();
+     if (!_rxBaLock) return false;
+@@ -612,6 +619,7 @@
+         &RTW88IEEE80211::reorderTimerFired);
+     if (!_reorderTimer) return false;
+     if (rxwl->addEventSource(_reorderTimer) != kIOReturnSuccess) return false;
++    rtw88_set_reorder_work(&RTW88IEEE80211::reorderWork, this);
+     IOLog("rtw88: RTW88IEEE80211 initialized\n");
+     return true;
+ }
+@@ -634,6 +642,10 @@
+         uint32_t ampdu = 1;
+         if (PE_parse_boot_argn("rtw88awdlampdu", &ampdu, sizeof(ampdu)) && !ampdu)
+             _awdlAmpduDisabled = true;
++        /* rtw88awdlhome=0 restores the unconditional 44/149/6 discovery hop. */
++        uint32_t home = 1;
++        if (PE_parse_boot_argn("rtw88awdlhome", &home, sizeof(home)) && !home)
++            _awdlHomeDisabled = true;
+     }
+ 
+     _connectTC = thread_call_allocate((thread_call_func_t)RTW88IEEE80211::connectTCFn,
+@@ -663,9 +675,9 @@
+     if (!_timer) return false;
+     if (_wl->addEventSource(_timer) != kIOReturnSuccess) return false;
+ 
+-    /* RX A-MPDU reorder: lock + hole-flush timer.  The timer lives on the
+-     * RX/interrupt workloop (not _wl) so reorder-released frames and normal RX
+-     * frames are delivered from the same thread — injectRxFrame's queue+flush
++    /* RX A-MPDU reorder: lock + hole-flush timer.  The timer only queues
++     * the flush on the NAPI work queue, so reorder-released frames and normal
++     * RX frames are delivered from the same thread — injectRxFrame's queue+flush
+      * is not safe against concurrent callers. */
+     _rxBaLock = IOLockAlloc();
+     if (!_rxBaLock) return false;
+@@ -675,6 +687,7 @@
+         &RTW88IEEE80211::reorderTimerFired);
+     if (!_reorderTimer) return false;
+     if (rxwl->addEventSource(_reorderTimer) != kIOReturnSuccess) return false;
++    rtw88_set_reorder_work(&RTW88IEEE80211::reorderWork, this);
+ 
+     IOLog("rtw88: RTW88IEEE80211 initialized\n");
+     return true;
+@@ -699,6 +712,7 @@
+         _reorderTimer->release();
+         _reorderTimer = nullptr;
+     }
++    rtw88_cancel_reorder_work(this);
+     if (_rxBaLock) { IOLockFree(_rxBaLock); _rxBaLock = nullptr; }
+     if (_timer)  { if (_wl) _wl->removeEventSource(_timer); _timer->release(); _timer = nullptr; }
+     if (_gate)   { if (_wl) _wl->removeEventSource(_gate); _gate->release(); _gate = nullptr; }
+@@ -1100,6 +1114,14 @@
+     return first;
+ }
+ 
++/* AP channel when it is itself a 5 GHz AWDL social channel, else 0. */
++uint8_t RTW88IEEE80211::staSocialChannelForAWDL() const
++{
++    if (_awdlHomeDisabled || !staAssociatedForAWDL()) return 0;
++    const uint16_t ch = _targetBSS.channel;
++    return (ch == 44 || ch == 149) && supportsAWDLChannel(ch) ? (uint8_t)ch : 0;
++}
++
+ bool RTW88IEEE80211::supportsAWDLChannel(uint16_t channel) const
+ {
+     if (!_hw || !_hw->wiphy || !channel) return false;
+@@ -1322,9 +1344,23 @@
+ void RTW88IEEE80211::rxFrame(struct sk_buff *skb)
+ {
+     if (!skb) return;
++    struct ieee80211_rx_status *rxs = IEEE80211_SKB_RXCB(skb);
++    /* Block Ack Request: FC, duration, RA, TA, BAR control, starting sequence.
++     * It is shorter than a data header. Multi-TID variants are ignored. */
++    if (skb->len >= 20 && skb->len < 32 && skb->data[0] == 0x84 &&
++        !(rxs->flag & RX_FLAG_FAILED_FCS_CRC) &&
++        _state == RTW88_STATE_CONNECTED &&
++        memcmp(skb->data + 4, _macAddr, 6) == 0 &&
++        memcmp(skb->data + 10, _targetBSS.bssid, 6) == 0) {
++        const uint16_t control = (uint16_t)(skb->data[16] | (skb->data[17] << 8));
++        const uint16_t ssc = (uint16_t)(skb->data[18] | (skb->data[19] << 8));
++        if (!(control & 0x0002) && !(ssc & 0x000f))
++            rxReorderBar((uint8_t)(control >> 12), (uint16_t)(ssc >> 4));
++        kfree_skb(skb);
++        return;
++    }
+     if (skb->len < 24) { kfree_skb(skb); return; }
+ 
+-    struct ieee80211_rx_status *rxs = IEEE80211_SKB_RXCB(skb);
+     /* A corrupted frame must not change association state, peer clocks, or
+      * enter either network interface even if a diagnostic RX filter admits it. */
+     if (rxs->flag & RX_FLAG_FAILED_FCS_CRC) {
+@@ -1803,7 +1839,9 @@
+         uint16_t hdrlen = ieee80211_get_hdrlen_from_skb(skb);
+         if (skb->len >= hdrlen) {
+             uint8_t tid = (uint8_t)(skb->data[ieee80211_qos_offset(hdr->frame_control)] & 0x0f);
+-            if (tid < kRxBaNumTid && _rxBa[tid] && _rxBa[tid]->active) {
++            /* Only a hint: rxReorderInput() rechecks it under _rxBaLock, and
++             * the object itself can be freed by a concurrent teardown. */
++            if (tid < kRxBaNumTid && _rxBa[tid]) {
+                 uint16_t sn = (uint16_t)
+                     ((le16_to_cpu(hdr->seq_ctrl) & 0xFFF0) >> 4);
+                 rxReorderInput(tid, skb, sn);   /* takes ownership of skb */
+@@ -1819,6 +1857,7 @@
+  * and hand each MSDU to the network stack as Ethernet.  Takes ownership of skb. */
+ void RTW88IEEE80211::deliverDataFrame(struct sk_buff *skb)
+ {
++    noteStaData();
+     struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+     uint16_t hdrlen = ieee80211_get_hdrlen_from_skb(skb);
+     if (skb->len < hdrlen) { kfree_skb(skb); return; }
+@@ -2060,7 +2099,7 @@
+ {
+     /* Preserve the outstanding deadline. Re-arming on every incoming frame
+      * can starve delivery indefinitely while a sequence-number hole exists.
+-     * Both callers and the callback execute on the RX workloop. */
++     * Both callers run on the NAPI work queue. */
+     if (_reorderTimer && !_reorderTimerArmed) {
+         _reorderTimerArmed = true;
+         _reorderTimer->setTimeoutMS(kReorderTimeoutMs);
+@@ -2111,11 +2150,55 @@
+ {
+     RTW88IEEE80211 *self = OSDynamicCast(RTW88IEEE80211, owner);
+     if (self) {
++        rtw88_queue_reorder_work();
++    }
++}
++
++void RTW88IEEE80211::reorderWork(void *context)
++{
++    RTW88IEEE80211 *self = (RTW88IEEE80211 *)context;
++    if (self) {
+         self->_reorderTimerArmed = false;
+         self->rxReorderFlushStale();
+     }
+ }
+ 
++/* The AP has given up on everything before ssn: release what we hold below it
++ * now instead of waiting for the hole-flush timeout. */
++void RTW88IEEE80211::rxReorderBar(uint8_t tid, uint16_t ssn)
++{
++    struct sk_buff *out[kRxBaMaxBuf];
++    uint32_t nout = 0;
++
++    if (tid >= kRxBaNumTid) return;
++    IOLockLock(_rxBaLock);
++    RxReorder *r = _rxBa[tid];
++    if (r && r->active && ((ssn - r->headSn) & 0xFFF) < 2048) {
++        while (r->headSn != ssn) {
++            uint16_t hidx = r->headSn % kRxBaMaxBuf;
++            if (!r->stored) { r->headSn = ssn; break; }
++            if (r->buf[hidx]) {
++                out[nout++] = r->buf[hidx];
++                r->buf[hidx] = nullptr;
++                r->stored--;
++            }
++            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
++        }
++        while (r->stored > 0 && nout < kRxBaMaxBuf) {
++            uint16_t hidx = r->headSn % kRxBaMaxBuf;
++            if (!r->buf[hidx]) break;
++            out[nout++] = r->buf[hidx];
++            r->buf[hidx] = nullptr;
++            r->stored--;
++            r->headSn = (uint16_t)((r->headSn + 1) & 0xFFF);
++        }
++    }
++    IOLockUnlock(_rxBaLock);
++
++    for (uint32_t i = 0; i < nout; i++)
++        deliverDataFrame(out[i]);
++}
++
+ /* ------------------------------------------------------------------ */
+ /*  TX status                                                           */
+ /* ------------------------------------------------------------------ */
+@@ -4406,6 +4489,7 @@
+      * mac80211 normally does this; we are bypassing mac80211's tx path. */
+     size_t total = mbuf_pkthdr_len(m);
+     if (total < 14 || total > 2048) { mbuf_freem(m); return false; }
++    noteStaData();
+     uint32_t paylen = (uint32_t)total - 14;
+ 
+     uint8_t eh[14];
+--- a/Feixiao/src/kext/RTW88IEEE80211.hpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.hpp
+@@ -174,6 +174,8 @@
+     bool supportsAWDLChannel(uint16_t channel) const;
+     bool staAssociatedForAWDL() const { return _associatedVisible && _state == RTW88_STATE_CONNECTED; }
+     uint16_t infrastructureChannel() const { return _targetBSS.channel; }
++    uint8_t staSocialChannelForAWDL() const;
++    uint32_t staDataFrames() const { return __atomic_load_n(&_staDataFrames, __ATOMIC_RELAXED); }
+     bool staTxBlockedByAWDL() const { return _awdlOffChannel; }
+     void restoreSTAChannelAfterAWDL();
+     void setAWDLAddress(const uint8_t *mac);
+@@ -326,6 +328,8 @@
+     void      rxReorderArmTimer();
+     void      rxReorderFlushStale();
+     static void reorderTimerFired(OSObject *owner, IOTimerEventSource *t);
++    static void reorderWork(void *context);
++    void rxReorderBar(uint8_t tid, uint16_t ssn);
+ 
+     /* Frame transmission helpers */
+     bool      txMgmtFrame(const uint8_t *frame, uint32_t len);
+@@ -418,6 +422,9 @@
+     /* AWDL TX Block Ack agreement, also under _awdlRateLock. */
+     RTW88AWDL::TxBlockAck _awdlBa;
+     bool                _awdlAmpduDisabled = false;
++    bool                _awdlHomeDisabled = false;
++    uint32_t            _staDataFrames = 0;
++    void noteStaData() { __atomic_fetch_add(&_staDataFrames, 1, __ATOMIC_RELAXED); }
+     volatile uint32_t   _awdlAmpduTx = 0;
+     volatile uint32_t   _awdlQosTx = 0;
+     volatile uint32_t   _awdlAmpduReportOk = 0;
+@@ -513,8 +520,8 @@
+     uint16_t _baBufSize  = 64;     /* advertised BlockAck buffer/window size   */
+ 
+     /* RX A-MPDU reorder buffer — one per TID with an active downlink BA.
+-     * Touched from the RX workloop (frame input) and the IEEE80211 workloop
+-     * (flush timer, disconnect teardown), so guarded by _rxBaLock.  Frames are
++     * Touched from the NAPI work queue (frame input, hole flush) and the
++     * IEEE80211 workloop (disconnect teardown), so guarded by _rxBaLock.  Frames are
+      * always delivered with the lock dropped to avoid holding it across the
+      * network-stack input path. */
+     static const uint16_t kRxBaMaxBuf   = 64;
+@@ -530,7 +537,7 @@
+     RxReorder *_rxBa[kRxBaNumTid] = {};
+     IOLock    *_rxBaLock      = nullptr;
+     IOTimerEventSource *_reorderTimer = nullptr;
+-    bool _reorderTimerArmed = false; // accessed only on the RX workloop
++    bool _reorderTimerArmed = false; // accessed only on the NAPI work queue
+ 
+     /* RSSI tracking */
+     int      _rssi     = -100;
+--- a/Feixiao/src/kext/kmod_info.c
++++ b/Feixiao/src/kext/kmod_info.c
+@@ -8,7 +8,7 @@
+ extern kern_return_t _stop(kmod_info_t *, void *);
+ extern int printf(const char *format, ...);
+ #ifdef RTW88_AIRPORT_KMOD
+-KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d25", _start, _stop)
++KMOD_EXPLICIT_DECL(com.rtw88.airport, "2.0.2d26", _start, _stop)
+ #else
+ KMOD_EXPLICIT_DECL(com.rtw88.driver, "1.0.1", _start, _stop)
+ #endif
+--- a/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
++++ b/Feixiao/tests/fixtures/awdl_runtime_v16.hpp
+@@ -96,6 +96,9 @@
+  IOReturn setAWDLChannel(uint16_t c){desired=c;if(!supportsAWDLChannel(c))return kIOReturnUnsupported;if(!powered)return kIOReturnNotReady;if(scan)return kIOReturnBusy;channel=c;off=associated&&c!=home;return 0;}
+  bool canTransmitAWDL()const{return powered&&!busy&&!scan&&channel&&channel==desired;}
+  bool staAssociatedForAWDL()const{return associated;}
++ uint8_t homeSocial=0; uint32_t staFrames=0;
++ uint8_t staSocialChannelForAWDL()const{return homeSocial;}
++ uint32_t staDataFrames()const{return staFrames;}
+  uint16_t infrastructureChannel()const{return home;}
+  bool staTxBlockedByAWDL()const{return off;}
+  void restoreSTAChannelAfterAWDL(){channel=home;off=false;++restores;}
+--- a/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.c
++++ b/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.c
+@@ -110,7 +110,8 @@
+ 		tx_data = rtw_pci_get_tx_data(skb);
+ 		dma = tx_data->dma;
+ 
+-		dma_unmap_single(&pdev->dev, dma, skb->len, DMA_TO_DEVICE);
++		if (!skb->rtw_tx_dma_slot)
++			dma_unmap_single(&pdev->dev, dma, skb->len, DMA_TO_DEVICE);
+ 		dev_kfree_skb_any(skb);
+ 	}
+ }
+@@ -128,6 +129,11 @@
+ 	/* free the ring itself */
+ 	dma_free_coherent(&pdev->dev, ring_sz, head, tx_ring->r.dma);
+ 	tx_ring->r.head = NULL;
++	if (tx_ring->slots) {
++		dma_free_coherent(&pdev->dev, len * RTK_PCI_TX_SLOT_SIZE,
++				  tx_ring->slots, tx_ring->slots_dma);
++		tx_ring->slots = NULL;
++	}
+ }
+ 
+ static void rtw_pci_free_rx_ring(struct rtw_dev *rtwdev,
+@@ -196,6 +202,15 @@
+ 	tx_ring->r.wp = 0;
+ 	tx_ring->r.rp = 0;
+ 
++	/* Mapping a frame on this port allocates, zeroes, registers and later
++	 * frees a contiguous buffer. Keep one per descriptor for the data ring;
++	 * without it every frame still takes the mapping path. */
++	tx_ring->slots = NULL;
++	if (len == RTK_BEQ_TX_DESC_NUM)
++		tx_ring->slots = dma_alloc_coherent(&pdev->dev,
++						    len * RTK_PCI_TX_SLOT_SIZE,
++						    &tx_ring->slots_dma, GFP_KERNEL);
++
+ 	return 0;
+ }
+ 
+@@ -608,7 +623,8 @@
+ 
+ 	tx_data = rtw_pci_get_tx_data(prev);
+ 	dma = tx_data->dma;
+-	dma_unmap_single(&rtwpci->pdev->dev, dma, prev->len, DMA_TO_DEVICE);
++	if (!prev->rtw_tx_dma_slot)
++		dma_unmap_single(&rtwpci->pdev->dev, dma, prev->len, DMA_TO_DEVICE);
+ 	dev_kfree_skb_any(prev);
+ }
+ 
+@@ -750,19 +766,34 @@
+ 
+ 	size = skb->len;
+ 
+-	if (queue == RTW_TX_QUEUE_BCN)
++	/* STA output and AWDL submit from different threads: claiming the
++	 * descriptor, filling it and publishing wp must be one step. */
++	spin_lock_bh(&rtwpci->irq_lock);
++
++	if (queue == RTW_TX_QUEUE_BCN) {
+ 		rtw_pci_release_rsvd_page(rtwpci, ring);
+-	else if (!avail_desc(ring->r.wp, ring->r.rp, ring->r.len))
++	} else if (!avail_desc(ring->r.wp, ring->r.rp, ring->r.len)) {
++		spin_unlock_bh(&rtwpci->irq_lock);
+ 		return -ENOSPC;
++	}
+ 
+ 	pkt_desc = skb_push(skb, chip->tx_pkt_desc_sz);
+ 	memset(pkt_desc, 0, tx_pkt_desc_sz);
+ 	pkt_info->qsel = rtw_pci_get_tx_qsel(skb, queue);
+ 	rtw_tx_fill_tx_desc(rtwdev, pkt_info, skb);
+-	dma = dma_map_single(&rtwpci->pdev->dev, skb->data, skb->len,
+-			     DMA_TO_DEVICE);
+-	if (dma_mapping_error(&rtwpci->pdev->dev, dma))
+-		return -EBUSY;
++	skb->rtw_tx_dma_slot = ring->slots && skb->len <= RTK_PCI_TX_SLOT_SIZE;
++	if (skb->rtw_tx_dma_slot) {
++		memcpy(ring->slots + ring->r.wp * RTK_PCI_TX_SLOT_SIZE,
++		       skb->data, skb->len);
++		dma = ring->slots_dma + ring->r.wp * RTK_PCI_TX_SLOT_SIZE;
++	} else {
++		dma = dma_map_single(&rtwpci->pdev->dev, skb->data, skb->len,
++				     DMA_TO_DEVICE);
++		if (dma_mapping_error(&rtwpci->pdev->dev, dma)) {
++			spin_unlock_bh(&rtwpci->irq_lock);
++			return -EBUSY;
++		}
++	}
+ 
+ 	/* after this we got dma mapped, there is no way back */
+ 	buf_desc = get_tx_buffer_desc(ring, tx_buf_desc_sz);
+@@ -784,8 +815,6 @@
+ 	skb->rtw_tx_report_sn = pkt_info->sn;
+ 	skb->rtw_tx_report_sn_valid = pkt_info->report;
+ 
+-	spin_lock_bh(&rtwpci->irq_lock);
+-
+ 	skb_queue_tail(&ring->queue, skb);
+ 
+ 	if (queue == RTW_TX_QUEUE_BCN)
+@@ -922,8 +951,9 @@
+ 			break;
+ 		}
+ 		tx_data = rtw_pci_get_tx_data(skb);
+-		dma_unmap_single(&rtwpci->pdev->dev, tx_data->dma, skb->len,
+-				 DMA_TO_DEVICE);
++		if (!skb->rtw_tx_dma_slot)
++			dma_unmap_single(&rtwpci->pdev->dev, tx_data->dma, skb->len,
++					 DMA_TO_DEVICE);
+ 
+ 		/* just free command packets from host to card */
+ 		if (hw_queue == RTW_TX_QUEUE_H2C) {
+--- a/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.h
++++ b/rtw88-stable/drivers/net/wireless/realtek/rtw88/pci.h
+@@ -9,6 +9,9 @@
+ 
+ #define RTK_DEFAULT_TX_DESC_NUM 128
+ #define RTK_BEQ_TX_DESC_NUM	256
++/* One descriptor plus the largest 1500-byte-MTU 802.11 frame; a power of two
++ * so that a slot never crosses a page. */
++#define RTK_PCI_TX_SLOT_SIZE	2048
+ 
+ #define RTK_MAX_RX_DESC_NUM	512
+ /* 11K + rx desc size */
+@@ -188,6 +191,8 @@
+ 	struct rtw_pci_ring r;
+ 	struct sk_buff_head queue;
+ 	bool queue_stopped;
++	u8 *slots;		/* optional r.len * RTK_PCI_TX_SLOT_SIZE */
++	dma_addr_t slots_dma;
+ };
+ 
+ struct rtw_pci_rx_buffer_desc {
