@@ -25,11 +25,13 @@ USB versions of these cards are not supported.
 
 ### RTL8822CE on macOS Tahoe
 
-Build **2.0.2d27** is a hardware-test candidate for the RTL8822CE. Its low-latency companion uses an IONetworkingFamily Ethernet controller with the `llw` name prefix and the AWDL MAC. The companion requests the transmit pull model required for Tahoe to attach a Skywalk flowswitch. The d26 companion used a standalone BSD ifnet. On the test machine that interface had `NOAUTONX`, and the Continuity Camera RTP connection failed twice when BSD requested a port reserved by Skywalk.
+Build **2.0.2d27 panicked at startup** on the RTL8822CE test machine. The AWDL timer scheduled the low-latency interface worker using a compatibility wrapper on a native kernel thread-call handle. Two boots reached the same call site at 9.60 and 9.65 seconds of uptime. Build **2.0.2d28** corrects the worker lifecycle and awaits hardware validation.
+
+The low-latency companion uses an IONetworkingFamily Ethernet controller with the `llw` name prefix and the AWDL MAC. The companion requests the transmit pull model required for Tahoe to attach a Skywalk flowswitch. The d26 companion used a standalone BSD ifnet. On the test machine that interface had `NOAUTONX`, and the Continuity Camera RTP connection failed twice when BSD requested a port reserved by Skywalk.
 
 The station receive path keeps group and No-Ack frames outside unicast Block Ack reorder windows and tracks expiration per buffered frame. Directed off-channel scans stall and resume station output, preserve access points with the same SSID, and limit the narrow-channel retry to the affected BSSID/channel. PCI command buffers are released on submission failure and station output reports rejected writes. IPv6 ULA routing is scoped to the companion. UDP delivery and neighbor resolution use observed flows and address ownership. Inbound AWDL ADDBA/DELBA counters distinguish peer requests from the existing transmit agreement. AWDL receive aggregation is still pending. If both interfaces share an IPv6 address, the first UDP datagram stays on `awdl0` until an outgoing flow identifies its owner.
 
-**Post-boot checks.** Confirm the driver and bridge UUIDs from the release below with `kmutil showloaded --list-only`. With AWDL active, inspect `ifconfig -v llw0` for a link-local address, the `TXSTART` flag, and both `netif` and `flowswitch` UUIDs. With the iPhone disconnected from USB, open the Continuity Camera source twice, moving an object in view. Check the Apple service's per-session `#ofFramesDispatched` and the absence of an RTP bind error in each session. Measure station throughput and AirDrop separately in each direction. Hardware results for d27 are pending.
+**Post-boot checks.** Confirm the driver and bridge UUIDs from the release below with `kmutil showloaded --list-only`. With AWDL active, inspect `ifconfig -v llw0` for a link-local address, the `TXSTART` flag, and both `netif` and `flowswitch` UUIDs. With the iPhone disconnected from USB, open the Continuity Camera source twice, moving an object in view. Check the Apple service's per-session `#ofFramesDispatched` and the absence of an RTP bind error in each session. Measure station throughput and AirDrop separately in each direction. Boot and camera validation for d28 are pending.
 
 Build 2.0.2d21 adds A-MPDU aggregation to fast AWDL unicast. Once the rate
 learner confirms an HT tier, the driver sends an ADDBA request (TID 0, 32-frame
@@ -221,12 +223,12 @@ On macOS with the Xcode x86_64 toolchain, run `make rtl8822ce` or `make`.
 It prepares the source, runs the radio and bridge regression tests, builds
 both kexts, checks their pinned executable hashes and verifies the bridge
 binding. Use `make rtl8822ce-source` to inspect the patched source in
-`build/rtl8822ce-2.0.2d27/source/AirPort_RTW88`.
+`build/rtl8822ce-2.0.2d28/source/AirPort_RTW88`.
 
-| Build output under `build/rtl8822ce-2.0.2d27/` | Mach-O UUID | SHA-256 of the signed executable |
+| Build output under `build/rtl8822ce-2.0.2d28/` | Mach-O UUID | SHA-256 of the signed executable |
 | --- | --- | --- |
-| `AirPort_RTW88-2.0.2d27.zip` | `608394A7-A63C-3883-A298-1230E11C4858` | `b5b2e70651168923efb3544ee44911f9e72bcb12ff864b700e52bff83308f110` |
-| `OwlyAirLinkBridge-rtl8822ce-2.0.2d27.zip` | `629957C4-2D05-30F0-86AD-C95258285B14` | `5862b7c9a0ccb5d6803e17db0f7fc28e0df52fcb76effdd010c7fbf8f4d64f2e` |
+| `AirPort_RTW88-2.0.2d28.zip` | `6A9D7E7A-1A70-3975-A54C-B4A22B88C42B` | `f9b03cef45fb66967fea1fb2a409249e6e830b439e90ceb669516ce83ee1d5c0` |
+| `OwlyAirLinkBridge-rtl8822ce-2.0.2d28.zip` | `96415C0C-CE4F-3FD3-93DA-2794B30E4615` | `f7784e33175050409c01bf60482bf3fda570c0f321ded305e845fe993d6eeed3` |
 
 The working OpenCore configuration loads the bridge after Lilu and the driver
 after IO80211FamilyLegacy. The corresponding EFI directory names are

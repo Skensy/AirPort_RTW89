@@ -1,0 +1,272 @@
+--- /dev/null
++++ b/Feixiao/src/compat/rtw88_serial_call.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
++#ifndef RTW88_SERIAL_CALL_H
++#define RTW88_SERIAL_CALL_H
++#include <kern/thread_call.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Dedicated handle for kernel-priority workers which may rearm while running. */
++typedef struct rtw88_call *rtw88_serial_call_t;
++rtw88_serial_call_t rtw88_serial_call_allocate(thread_call_func_t fn, thread_call_param_t arg);
++boolean_t rtw88_serial_call_enter(rtw88_serial_call_t call);
++/* Stop producers before freeing. Waits for queued and active callbacks. */
++boolean_t rtw88_serial_call_free(rtw88_serial_call_t call);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- a/Feixiao/src/compat/rtw88_thread_call.c
++++ b/Feixiao/src/compat/rtw88_thread_call.c
+@@ -4,6 +4,7 @@
+  * which have not yet entered our trampoline. No private KPI is referenced.
+  */
+ #include "rtw88_compat.h"
++#include "rtw88_serial_call.h"
+ #undef thread_call_allocate
+ #undef thread_call_enter
+ #undef thread_call_enter_delayed
+@@ -36,7 +37,8 @@
+     IOLockUnlock(c->lock);
+ }
+ 
+-thread_call_t rtw88_thread_call_allocate(thread_call_func_t fn, thread_call_param_t arg)
++static struct rtw88_call *rtw88_call_allocate(thread_call_func_t fn, thread_call_param_t arg,
++                                               bool serial)
+ {
+     if (!fn) return NULL;
+     struct rtw88_call *c = IOMalloc(sizeof(*c));
+@@ -46,15 +48,29 @@
+     if (!c->lock) { IOFree(c, sizeof(*c)); return NULL; }
+     c->function = fn;
+     c->argument = arg;
+-    c->native = thread_call_allocate(rtw88_call_dispatch, c);
++    if (serial) {
++        c->native = thread_call_allocate_with_options(rtw88_call_dispatch, c,
++                          THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++    } else {
++        c->native = thread_call_allocate(rtw88_call_dispatch, c);
++    }
+     if (!c->native) { IOLockFree(c->lock); IOFree(c, sizeof(*c)); return NULL; }
+-    return (thread_call_t)c;
++    return c;
+ }
+ 
+-static boolean_t rtw88_call_submit(thread_call_t handle, uint64_t deadline, bool delayed)
++thread_call_t rtw88_thread_call_allocate(thread_call_func_t fn, thread_call_param_t arg)
+ {
+-    if (!handle) return false;
+-    struct rtw88_call *c = (struct rtw88_call *)handle;
++    return (thread_call_t)rtw88_call_allocate(fn, arg, false);
++}
++
++rtw88_serial_call_t rtw88_serial_call_allocate(thread_call_func_t fn, thread_call_param_t arg)
++{
++    return rtw88_call_allocate(fn, arg, true);
++}
++
++static boolean_t rtw88_call_submit(struct rtw88_call *c, uint64_t deadline, bool delayed)
++{
++    if (!c) return false;
+     IOLockLock(c->lock);
+     boolean_t already = c->pending || c->canceling;
+     /* Coalesce while a callback is queued or dequeued but not entered.
+@@ -71,8 +87,20 @@
+     return already;
+ }
+ 
+-boolean_t rtw88_thread_call_enter(thread_call_t h) { return rtw88_call_submit(h, 0, false); }
+-boolean_t rtw88_thread_call_enter_delayed(thread_call_t h, uint64_t d) { return rtw88_call_submit(h, d, true); }
++boolean_t rtw88_serial_call_enter(rtw88_serial_call_t call)
++{
++    return rtw88_call_submit(call, 0, false);
++}
++
++boolean_t rtw88_thread_call_enter(thread_call_t h)
++{
++    return rtw88_call_submit((struct rtw88_call *)h, 0, false);
++}
++
++boolean_t rtw88_thread_call_enter_delayed(thread_call_t h, uint64_t d)
++{
++    return rtw88_call_submit((struct rtw88_call *)h, d, true);
++}
+ 
+ boolean_t rtw88_thread_call_cancel(thread_call_t handle)
+ {
+@@ -86,10 +114,9 @@
+     return canceled;
+ }
+ 
+-boolean_t rtw88_thread_call_cancel_wait(thread_call_t handle)
++static boolean_t rtw88_call_cancel_wait(struct rtw88_call *c)
+ {
+-    if (!handle) return false;
+-    struct rtw88_call *c = (struct rtw88_call *)handle;
++    if (!c) return false;
+     IOLockLock(c->lock);
+     c->canceling = true;
+     boolean_t canceled = thread_call_cancel(c->native);
+@@ -101,13 +128,22 @@
+     return canceled;
+ }
+ 
+-boolean_t rtw88_thread_call_free(thread_call_t handle)
++boolean_t rtw88_thread_call_cancel_wait(thread_call_t handle)
+ {
+-    if (!handle) return false;
+-    struct rtw88_call *c = (struct rtw88_call *)handle;
+-    rtw88_thread_call_cancel_wait(handle);
++    return rtw88_call_cancel_wait((struct rtw88_call *)handle);
++}
++
++boolean_t rtw88_serial_call_free(rtw88_serial_call_t c)
++{
++    if (!c) return false;
++    rtw88_call_cancel_wait(c);
+     if (!thread_call_free(c->native)) return false;
+     IOLockFree(c->lock);
+     IOFree(c, sizeof(*c));
+     return true;
+ }
++
++boolean_t rtw88_thread_call_free(thread_call_t handle)
++{
++    return rtw88_serial_call_free((struct rtw88_call *)handle);
++}
+--- a/Feixiao/src/kext/AirportRTW88.hpp
++++ b/Feixiao/src/kext/AirportRTW88.hpp
+@@ -16,6 +16,7 @@
+ #include <IOKit/80211/IO80211Interface.h>
+ #include <IOKit/80211/IO80211VirtualInterface.h>
+ #include <kern/thread_call.h>
++#include "../compat/rtw88_serial_call.h"
+ #include <IOKit/80211/IO80211P2PInterface.h>
+ #include <IOKit/pci/IOPCIDevice.h>
+ #include <IOKit/IOInterruptEventSource.h>
+@@ -277,7 +278,7 @@
+     class RTW88LLWController *_llwController = nullptr;
+     ifnet_t _llwIfnet = nullptr;
+     IOLock *_llwLock = nullptr;
+-    thread_call_t _llwIPv6Call = nullptr;
++    rtw88_serial_call_t _llwIPv6Call = nullptr;
+     volatile bool _llwUp = false;
+     bool _llwWanted = false;
+     uint8_t _llwPublishedAddress[6] = {};
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -132,10 +132,10 @@
+     _pciDev->retain();
+     _llwLock = IOLockAlloc();
+     if (_llwLock)
+-        _llwIPv6Call = thread_call_allocate_with_options(
++        _llwIPv6Call = rtw88_serial_call_allocate(
+             [](thread_call_param_t owner, thread_call_param_t) {
+                 static_cast<AirportRTW88 *>(owner)->startLLWIPv6();
+-            }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++            }, this);
+     if (!_llwLock || !_llwIPv6Call) setProperty("LLW_STATE", "worker-unavailable");
+ 
+     /* Locks para tracking DMA -- antes faltaban por completo */
+@@ -3516,7 +3516,7 @@
+     if (wasWanted != _llwWanted) ++_llwGeneration;
+     if (!_llwWanted) __atomic_store_n(&_llwUp, false, __ATOMIC_RELEASE);
+     if (_llwIPv6Call && !_shutdown && (wasWanted != _llwWanted || (_llwWanted && !_llwUp)))
+-        thread_call_enter(_llwIPv6Call);
++        rtw88_serial_call_enter(_llwIPv6Call);
+     IOLockUnlock(_llwLock);
+     if (!up && wasWanted) resetLLWTraffic();
+ }
+@@ -3644,7 +3644,7 @@
+     auto call = _llwIPv6Call;
+     _llwIPv6Call = nullptr;
+     IOLockUnlock(_llwLock);
+-    if (call) { thread_call_cancel_wait(call); thread_call_free(call); }
++    if (call) rtw88_serial_call_free(call);
+     resetLLWTraffic();
+     (void)retireLLWController();
+ }
+--- a/Feixiao/src/kext/AirportRTW88AWDL.cpp
++++ b/Feixiao/src/kext/AirportRTW88AWDL.cpp
+@@ -192,7 +192,7 @@
+             if (changed) {
+                 ++_llwGeneration;
+                 __atomic_store_n(&_llwUp, false, __ATOMIC_RELEASE);
+-                if (_llwWanted && !_shutdown && _llwIPv6Call) thread_call_enter(_llwIPv6Call);
++                if (_llwWanted && !_shutdown && _llwIPv6Call) rtw88_serial_call_enter(_llwIPv6Call);
+             }
+             IOLockUnlock(_llwLock);
+         }
+--- a/Feixiao/tests/test_v223_llw0.py
++++ b/Feixiao/tests/test_v223_llw0.py
+@@ -60,7 +60,7 @@
+ teardown = body(air, 'void AirportRTW88::teardown()')
+ assert teardown.index('destroyLLWInterface()') < teardown.index('detachAWDLOutputFilter()')
+ destroy = body(air, 'void AirportRTW88::destroyLLWInterface()')
+-assert destroy.index('thread_call_cancel_wait(call)') < destroy.index('retireLLWController()')
++assert destroy.index('rtw88_serial_call_free(call)') < destroy.index('retireLLWController()')
+ assert 'if (ifp) ifnet_release(ifp);' in body(air, 'bool AirportRTW88::retireLLWController()')
+ 
+ assert 'errno_t handleLLWOutput(ifnet_t interface, mbuf_t m);' in hpp
+--- a/Feixiao/tests/workqueue_runtime.c
++++ b/Feixiao/tests/workqueue_runtime.c
+@@ -28,6 +28,11 @@
+ /* Deterministic native thread-call mock, for the wrapper test only. */
+ struct native_call { void (*fn)(void *,void *); void *arg; int queued; };
+ void *thread_call_allocate(void (*fn)(void *,void *),void *arg) { struct native_call *c=calloc(1,sizeof(*c));c->fn=fn;c->arg=arg;return c; }
++void *thread_call_allocate_with_options(void (*fn)(void *,void *), void *arg,
++                                        int priority, unsigned options) {
++    if (priority != 1 || options != 1) return NULL;
++    return thread_call_allocate(fn, arg);
++}
+ int thread_call_enter(struct native_call *c) { return __atomic_exchange_n(&c->queued,1,__ATOMIC_SEQ_CST); }
+ int thread_call_enter_delayed(struct native_call *c,uint64_t d) { (void)d;return thread_call_enter(c); }
+ int thread_call_cancel(struct native_call *c) { return __atomic_exchange_n(&c->queued,0,__ATOMIC_SEQ_CST); }
+--- a/Feixiao/tests/thread_call_cases.c
++++ b/Feixiao/tests/thread_call_cases.c
+@@ -4,6 +4,33 @@
+ static void callback(thread_call_param_t a, thread_call_param_t b) { (void)a;(void)b;__atomic_add_fetch(&calls,1,__ATOMIC_SEQ_CST);__atomic_store_n(&entered,1,__ATOMIC_SEQ_CST);while(!__atomic_load_n(&release_callback,__ATOMIC_SEQ_CST))IOSleep(1); }
+ static int wait_flag(int *p) { for(int i=0;i<2000;i++){if(__atomic_load_n(p,__ATOMIC_SEQ_CST))return 1;IOSleep(1);}return 0; }
+ static void cancel_thread(void *h,wait_result_t wr) { (void)wr;rtw88_thread_call_cancel_wait(h);__atomic_store_n(&canceled_done,1,__ATOMIC_SEQ_CST);thread_terminate(current_thread()); }
++static int serial_freed;
++static void free_serial(void *worker, wait_result_t reason) {
++    (void)reason;
++    int success = rtw88_serial_call_free(worker);
++    __atomic_store_n(&serial_freed, success ? 1 : -1, __ATOMIC_SEQ_CST);
++    thread_terminate(current_thread());
++}
++
++static int serial_worker_cases(void) {
++    rtw88_serial_call_t worker = rtw88_serial_call_allocate(callback, NULL);
++    if (!worker) return 11;
++    __atomic_store_n(&entered, 0, __ATOMIC_SEQ_CST);
++    __atomic_store_n(&release_callback, 0, __ATOMIC_SEQ_CST);
++    if (rtw88_serial_call_enter(worker) || !rtw88_serial_call_enter(worker)) return 12;
++    mock_fire(worker->native);
++    mock_allow_dispatch();
++    if (!wait_flag(&entered)) return 13;
++    if (rtw88_serial_call_enter(worker) || !rtw88_serial_call_enter(worker)) return 14;
++    thread_t thread;
++    if (kernel_thread_start(free_serial, worker, &thread) != KERN_SUCCESS) return 15;
++    IOSleep(20);
++    if (__atomic_load_n(&serial_freed, __ATOMIC_SEQ_CST)) return 16;
++    __atomic_store_n(&release_callback, 1, __ATOMIC_SEQ_CST);
++    if (!wait_flag(&serial_freed)) return 17;
++    return __atomic_load_n(&serial_freed, __ATOMIC_SEQ_CST) == 1 && calls == 2 ? 0 : 18;
++}
++
+ int main(void) {
+     thread_call_t h=rtw88_thread_call_allocate(callback,NULL);if(!h)return 1;
+     if(rtw88_thread_call_enter(h)||!rtw88_thread_call_enter(h))return 2;
+@@ -22,5 +49,5 @@
+     __atomic_store_n(&release_callback,1,__ATOMIC_SEQ_CST);
+     if(!wait_flag(&canceled_done)||calls!=1)return 9;
+     if(!rtw88_thread_call_free(h))return 10;
+-    return 0;
++    return serial_worker_cases();
+ }

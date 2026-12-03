@@ -20,6 +20,7 @@ python3 "$patch_dir/test_d27_llw_pull.py" "$work/AirPort_RTW88"
 python3 "$patch_dir/test_d27_continuity.py" "$work/AirPort_RTW88"
 cd "$work/AirPort_RTW88/Feixiao"
 python3 tests/test_version_coherence.py
+python3 tests/audit_offline.py
 python3 tests/test_v48_pairwise_ht.py
 python3 tests/test_hotspot_scan.py
 python3 tests/test_connected_scan.py
@@ -40,6 +41,7 @@ python3 tests/test_v224_llw0_reuseport.py
 python3 tests/test_v225_llw0_sftrace.py
 python3 tests/test_v213_awdl_integrated.py
 make airport "CC=xcrun clang -ffile-prefix-map=$work=." "CXX=xcrun clang++ -ffile-prefix-map=$work=."
+python3 "$patch_dir/test_d28_llw_worker.py" "$work/AirPort_RTW88"
 bundle=build/out/AirPort_RTW88.kext
 exe="$bundle/Contents/MacOS/AirPort_RTW88"
 xcrun nm -uj "$exe" > "$scratch/imports"

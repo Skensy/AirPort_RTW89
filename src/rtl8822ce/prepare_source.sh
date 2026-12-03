@@ -47,6 +47,8 @@ patch -F 0 -p1 < "$patch_dir/tahoe-d27-awdl-ba.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-d27-llw-routing.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-d27-continuity.patch"
 patch -F 0 -p1 < "$patch_dir/tahoe-d27-routing-tests.patch"
+patch -F 0 -p1 < "$patch_dir/tahoe-d28-version.patch"
+patch -F 0 -p1 < "$patch_dir/tahoe-d28-llw-worker.patch"
 cp "$patch_dir/../kext/rtw89_scan_ioctl.hpp" Feixiao/src/kext/
 cd "$work"
 touch .prepared

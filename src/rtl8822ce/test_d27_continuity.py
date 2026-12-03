@@ -35,7 +35,7 @@ static ifnet_t named = nullptr;
 static int created = 0;
 void IOLockLock(int *) {}
 void IOLockUnlock(int *) {}
-void thread_call_enter(int *call) { ++*call; }
+void rtw88_serial_call_enter(int *call) { ++*call; }
 int ifnet_reference(ifnet_t i) { ++i->refs; return 0; }
 int ifnet_release(ifnet_t i) { assert(i && i->refs > 0); --i->refs; return 0; }
 int ifnet_find_by_name(const char *name, ifnet_t *out) {
