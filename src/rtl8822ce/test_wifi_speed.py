@@ -22,13 +22,13 @@ with tempfile.TemporaryDirectory(prefix='rtw88-speed-') as temp:
     awdl = (feixiao / 'src/kext/RTW88AWDLManager.cpp').read_text()
     (out / 'wifi_speed.inc').write_text(
         ''.join(body(station, f'void RTW88IEEE80211::{n}(') for n in
-                ('rxReorderInput', 'rxReorderBar', 'rxReorderFlushStale')) +
+                ('processRxData', 'rxReorderInput', 'rxReorderBar', 'rxReorderArmTimer', 'rxReorderFlushStale')) +
         ''.join(body(awdl, f'void RTW88AWDLManager::{n}(') for n in
                 ('buildLocalDiscoverySequence', 'buildHomeDiscoverySequence')))
     subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsanitize=address,undefined', '-I', str(out),
                     str(tests / 'test_wifi_speed.cpp'), '-o', str(out / 'cpp')], check=True)
     subprocess.run([out / 'cpp'], check=True)
-    print('PASS RX reorder BAR release, wrap, duplicate, teardown; AWDL home-channel sweep')
+    print('PASS RX reorder BAR/release, wrap, duplicate, teardown, group/No-Ack separation, per-frame deadlines; AWDL home-channel sweep')
 
     sim = out / 'sim'
     sim.mkdir()

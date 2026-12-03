@@ -1,0 +1,93 @@
+--- a/Feixiao/src/kext/RTW88AWDLProtocol.hpp
++++ b/Feixiao/src/kext/RTW88AWDLProtocol.hpp
+@@ -374,18 +374,30 @@
+ /* Parse a BACK action addressed to `own` on the AWDL BSSID. */
+ struct BackAction { uint8_t action = 0, dialog = 0; uint16_t status = 0, param = 0; };
+ inline bool parseAwdlBack(const uint8_t *f, size_t n, const uint8_t own[6], BackAction &out) {
+-    if (!f || !own || n < 26 || f[0] != 0xd0 || (f[1] & 0x47) || f[24] != 3 ||
+-        memcmp(f + 4, own, 6) || memcmp(f + 16, awdlBssid, 6) || (f[10] & 1)) return false;
+-    BackAction a; a.action = f[25];
+-    if (a.action == 1) {
+-        if (n < 33) return false;
+-        a.dialog = f[26];
+-        a.status = uint16_t(f[27] | f[28] << 8);
+-        a.param = uint16_t(f[29] | f[30] << 8);
++    if (!f || !own || n < 24 || f[0] != 0xd0 || (f[1] & 0x47) ||
++        (f[22] & 0x0f) || !unicast(own) || !unicast(f + 10) ||
++        memcmp(f + 4, own, 6) || !memcmp(f + 10, own, 6) ||
++        memcmp(f + 16, awdlBssid, 6)) return false;
++    // A management frame with +HTC has a four-byte HT Control field.
++    const size_t header = (f[1] & 0x80) ? 28 : 24;
++    if (n < header + 2) return false;
++    const uint8_t *body = f + header;
++    const size_t length = n - header;
++    if (body[0] != 3) return false;
++    BackAction a; a.action = body[1];
++    if (a.action == 0) {
++        if (length < 9 || (body[7] & 0x0f)) return false;
++        a.dialog = body[2];
++        a.param = le16(body + 3);
++    } else if (a.action == 1) {
++        if (length < 9) return false;
++        a.dialog = body[2];
++        a.status = le16(body + 3);
++        a.param = le16(body + 5);
+     } else if (a.action == 2) {
+-        if (n < 30) return false;
+-        a.param = uint16_t(f[26] | f[27] << 8);
+-    } else if (a.action != 0) {
++        if (length < 6) return false;
++        a.param = le16(body + 2);
++    } else {
+         return false;
+     }
+     out = a; return true;
+--- a/Feixiao/src/kext/RTW88IEEE80211.cpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.cpp
+@@ -2325,8 +2325,19 @@
+     if (!_awdlReceiveMode || !RTW88AWDL::parseAwdlBack(frame, len, _awdlAddress, a))
+         return false;
+     __atomic_add_fetch(&_awdlBackRx, 1U, __ATOMIC_RELAXED);
+-    if (!_awdlRateLock || a.action == 0)
+-        return true;   /* Inbound ADDBA requests keep the previous behaviour. */
++    // Count observed frames, including retries, independently of our TX agreement.
++    if (a.action == 0) {
++        __atomic_add_fetch(&_awdlRxAddbaRequests, 1U, __ATOMIC_RELAXED);
++        return true;
++    }
++    if (a.action == 2) {
++        if (a.param & 0x0800U) {
++            __atomic_add_fetch(&_awdlRxDelbaFromOriginator, 1U, __ATOMIC_RELAXED);
++            return true;
++        }
++        __atomic_add_fetch(&_awdlRxDelbaFromRecipient, 1U, __ATOMIC_RELAXED);
++    }
++    if (!_awdlRateLock) return true;
+     const uint64_t now = rtw88MonotonicUS();
+     bool changed = false;
+     IOInterruptState irq = IOSimpleLockLockDisableInterrupt(_awdlRateLock);
+@@ -2399,6 +2410,12 @@
+     owner->setProperty("AWDL_AMPDU_REPORT_OK", (uint64_t)_awdlAmpduReportOk, 32);
+     owner->setProperty("AWDL_AMPDU_REPORT_FAIL", (uint64_t)_awdlAmpduReportFail, 32);
+     owner->setProperty("AWDL_BACK_RX", (uint64_t)__atomic_load_n(&_awdlBackRx, __ATOMIC_RELAXED), 32);
++    owner->setProperty("AWDL_RX_ADDBA_REQUESTS",
++        (uint64_t)__atomic_load_n(&_awdlRxAddbaRequests, __ATOMIC_RELAXED), 32);
++    owner->setProperty("AWDL_RX_DELBA_FROM_ORIGINATOR",
++        (uint64_t)__atomic_load_n(&_awdlRxDelbaFromOriginator, __ATOMIC_RELAXED), 32);
++    owner->setProperty("AWDL_RX_DELBA_FROM_RECIPIENT",
++        (uint64_t)__atomic_load_n(&_awdlRxDelbaFromRecipient, __ATOMIC_RELAXED), 32);
+     owner->setProperty("RTW88_TXR_PCI_ENQUEUED", (uint64_t)enqueued, 32);
+     owner->setProperty("RTW88_TXR_WAIT_QUEUE_DEPTH", (uint64_t)queueDepth, 32);
+     owner->setProperty("RTW88_TXR_C2H_SEEN", (uint64_t)c2hSeen, 32);
+--- a/Feixiao/src/kext/RTW88IEEE80211.hpp
++++ b/Feixiao/src/kext/RTW88IEEE80211.hpp
+@@ -430,6 +430,9 @@
+     volatile uint32_t   _awdlAmpduReportOk = 0;
+     volatile uint32_t   _awdlAmpduReportFail = 0;
+     volatile uint32_t   _awdlBackRx = 0;
++    volatile uint32_t   _awdlRxAddbaRequests = 0;
++    volatile uint32_t   _awdlRxDelbaFromOriginator = 0;
++    volatile uint32_t   _awdlRxDelbaFromRecipient = 0;
+     uint8_t             _macAddr[6]   = {};
+     uint32_t            _timeoutMs    = 0;
+ 
