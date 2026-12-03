@@ -1,0 +1,98 @@
+--- a/Feixiao/tests/test_power.py
++++ b/Feixiao/tests/test_power.py
+@@ -17,7 +17,21 @@
+  IOReturn cmdGetState(RTW88StateResult *out){if(!result)*out=state;return result;}
+ };
+ struct Interface { int messages=0; void postMessage(unsigned n){if(n==APPLE80211_M_POWER_CHANGED)messages++;} };
++struct TestGate { bool held=false; };
++template <class Owner, class Action>
++static IOReturn stationGated(TestGate *gate, Owner *, Action action) {
++ if (!gate) return kIOReturnNotReady;
++ gate->held=true;
++ IOReturn result=action();
++ gate->held=false;
++ return result;
++}
+ class AirportRTW88 { public:
++ TestGate gate; TestGate *_workLoop=&gate;
++ IOReturn requestStationPower(bool on) {
++  if (!_workLoop || !_workLoop->held) return kIOReturnNotReady;
++  return on ? _ieee80211->cmdPowerOn() : _ieee80211->cmdPowerOff();
++ }
+  bool _shutdown=false;
+  Backend *_ieee80211; Interface *_netif;
+  IOReturn handlePOWER(bool,apple80211_power_data *);
+@@ -39,6 +53,7 @@
+  p.num_radios=APPLE80211_MAX_RADIO+1;if(driver.handlePOWER(true,&p)!=kIOReturnBadArgument)return 8;
+  p.num_radios=1;p.power_state[0]=APPLE80211_POWER_TX;if(driver.handlePOWER(true,&p)!=kIOReturnUnsupported)return 9;
+  p.num_radios=2;p.power_state[0]=1;p.power_state[1]=0;if(driver.handlePOWER(true,&p)!=kIOReturnUnsupported)return 10;
++ if(backend.on!=1||backend.off!=1||iface.messages!=2)return 17;
+  p.num_radios=1;p.power_state[0]=1;backend.result=kIOReturnError;
+  if(driver.handlePOWER(true,&p)!=kIOReturnError||iface.messages!=2)return 11;
+  p.version=77;if(driver.handlePOWER(false,&p)!=kIOReturnError||p.version!=77)return 12;
+@@ -49,6 +64,11 @@
+  for(unsigned i=0;i<6;i++){backend.state.state=states[i];if(driver.handleSTATE(&status.value)||status.value.version!=1||status.value.state!=expected[i])return 13;}
+  if(status.before!=1||status.after!=2)return 14;
+  if(driver.handlePOWER(false,nullptr)!=kIOReturnBadArgument||driver.handleSTATE(nullptr)!=kIOReturnBadArgument)return 15;
++ p.version=APPLE80211_VERSION;
++ driver._workLoop=nullptr;
++ int beforeGate=backend.on+backend.off;
++ if(driver.handlePOWER(true,&p)!=kIOReturnNotReady||backend.on+backend.off!=beforeGate||iface.messages!=2)return 18;
++ driver._workLoop=&driver.gate;
+  driver._shutdown=true;
+  int calls=backend.on+backend.off;
+  if(driver.handlePOWER(true,&p)!=kIOReturnNotReady||backend.on+backend.off!=calls)return 16;
+--- a/Feixiao/tests/test_v200_hibernation.py
++++ b/Feixiao/tests/test_v200_hibernation.py
+@@ -1,27 +1,42 @@
+ #!/usr/bin/env python3
+ from pathlib import Path
++import plistlib
++import re
+ root = Path(__file__).resolve().parents[1]
+ a = (root/'src/kext/AirportRTW88.cpp').read_text()
+ h = (root/'src/kext/AirportRTW88.hpp').read_text()
+ i = (root/'src/kext/RTW88IEEE80211.cpp').read_text()
+ m = (root/'src/kext/RTW88AWDLManager.cpp').read_text()
+-plist = (root/'AirPort_RTW88.kext/Contents/Info.plist').read_text()
++with (root/'AirPort_RTW88.kext/Contents/Info.plist').open('rb') as bundle:
++    info = plistlib.load(bundle)
++version = info['CFBundleVersion']
++release = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:[a-z]+\d+)?', version)
++wake_start = a.index('IOReturn AirportRTW88::restoreAfterSystemWake()')
++wake = a[wake_start:a.index('\n}', wake_start)]
++finish_start = a.index('IOReturn AirportRTW88::finishStationWake()')
++finish = a[finish_start:a.index('\n}', finish_start)]
+ kmod = (root/'src/kext/kmod_info.c').read_text()
+ checks = [
+- ('2.0.0 driver tag', ('2.0.0-hibernate-recovery' in a or ('2.0.0-awdl-itlwm-bridge' in a or '2.0.0-awdl-channel-report' in a or ('2.0.0-awdl-peer-ipv6' in a or '2.0.0-awdl-peer-lifecycle' in a)))),
+- ('2.0.0 bundle version', plist.count('<string>2.0.0</string>') >= 2),
+- ('2.0.0 kmod version', '"2.0.0"' in kmod),
++ ('driver build tag matches bundle', f'setProperty("DriverBuild", "{version}-' in a),
++ ('bundle is a hibernation-capable release', info['CFBundleShortVersionString'] == version
++  and release is not None and tuple(map(int, release.groups())) >= (2, 0, 0)),
++ ('AirPort kmod version matches bundle', f'KMOD_EXPLICIT_DECL(com.rtw88.airport, "{version}",' in kmod),
+  ('IONetwork PM registration', 'registerWithPolicyMaker' in a and 'registerPowerDriver' in a),
+  ('two explicit PM states', 'kRTW88PowerStateOff' in a and 'kRTW88PowerStateOn' in a),
+  ('sleep stops AWDL first', a.find('suspendForPowerTransition()') < a.find('suspendForSystemSleep()')),
+  ('sleep powers core off before DMA fence', a.find('suspendForSystemSleep()') < a.find('stopDMA()', a.find('quiesceForSystemSleep'))),
+- ('wake restores memory and bus master', 'setMemoryEnable(true)' in a and 'setBusMasterEnable(true)' in a),
+- ('DMA remains fenced during firmware restore', a.find('cmdPowerOn()') < a.find('__atomic_store_n(&_dmaStopped, false', a.find('restoreAfterSystemWake'))),
+- ('interrupt enabled after firmware restore', a.find('cmdPowerOn()') < a.find('_intrSrc->enable()', a.find('restoreAfterSystemWake'))),
+- ('hibernate never resurrects association', 'association is intentionally not resurrected' in a),
++ ('wake restores memory and bus master', 'setMemoryEnable(true)' in wake and 'setBusMasterEnable(true)' in wake),
++ ('DMA remains fenced during firmware restore', 0 <= wake.find('cmdPowerOn()') < wake.find('__atomic_store_n(&_dmaStopped, false')),
++ ('interrupt enabled after firmware restore', 0 <= wake.find('cmdPowerOn()') < wake.find('_intrSrc->enable()')),
++ ('wake reports link down for fresh association',
++  'setLinkStatus(kIONetworkLinkValid | kIONetworkLinkNoNetworkChange)' in finish
++  and 'kIONetworkLinkActive' not in wake + finish and 'cmdConnect(' not in wake + finish),
+  ('scan worker cancelled for system sleep', 'thread_call_cancel_wait(_manualScanTC)' in i and 'suspendForSystemSleep' in i),
+  ('AWDL suspend/resume retains manager', 'RTW88AWDLManager::suspendForPowerTransition' in m and 'RTW88AWDLManager::resumeAfterPowerTransition' in m),
+- ('Wi-Fi-off wake does not restart AWDL', 'if (_awdlManager && _pmRadioWasPowered)' in a),
++ ('Wi-Fi-off wake does not restart AWDL', 'const bool powerRadio = _pmPendingRadio == RadioRequest::On ||' in wake
++  and '(_pmPendingRadio == RadioRequest::Unchanged && _pmRadioWasPowered)' in wake
++  and 0 <= wake.find('if (powerRadio)') < wake.find('cmdPowerOn()')
++  and 0 <= wake.find('if (_awdlManager && powerRadio)') < wake.find('_awdlManager->scheduleDiscovery()')),
+  ('TX stalls during PM transition', '_pmTransition' in a and 'kIOReturnOutputStall' in a),
+  ('PM telemetry exported', 'PM_LAST_SLEEP_RESULT' in a and 'PM_LAST_WAKE_RESULT' in a and 'PM_SLEEP_COUNT' in a),
+ ]

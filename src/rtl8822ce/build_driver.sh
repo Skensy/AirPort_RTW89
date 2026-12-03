@@ -17,9 +17,12 @@ python3 "$patch_dir/test_d27_scan.py" "$work/AirPort_RTW88"
 python3 "$patch_dir/test_d27_awdl_ba.py" "$work/AirPort_RTW88"
 python3 "$patch_dir/test_llw_routing.py" "$work/AirPort_RTW88"
 python3 "$patch_dir/test_d27_llw_pull.py" "$work/AirPort_RTW88"
+python3 "$patch_dir/test_d29_station_power.py" "$work/AirPort_RTW88"
 python3 "$patch_dir/test_d27_continuity.py" "$work/AirPort_RTW88"
 cd "$work/AirPort_RTW88/Feixiao"
 python3 tests/test_version_coherence.py
+python3 tests/test_power.py
+python3 tests/test_v200_hibernation.py
 python3 tests/audit_offline.py
 python3 tests/test_v48_pairwise_ht.py
 python3 tests/test_hotspot_scan.py

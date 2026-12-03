@@ -1,4 +1,4 @@
-"""Exercise the companion's actual pull callbacks with a host ifnet queue."""
+"""Exercise the companion's BSD identity and actual pull callbacks with a host ifnet queue."""
 from pathlib import Path
 import subprocess
 import sys
@@ -14,10 +14,38 @@ def body(signature):
 code = r'''
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 using IOReturn = int;
 using IOOptionBits = unsigned;
 constexpr int kIOReturnBadArgument = 1, kIOReturnSuccess = 0, kIOReturnOffline = 2,
               kIOReturnNoFrames = 3, kIOReturnTimeout = 4;
+struct IOEthernetAddress { unsigned char bytes[6]; };
+struct ifnet_init_params {
+    const void *uniqueid = nullptr;
+    unsigned uniqueid_len = 0;
+    const char *name = nullptr;
+    unsigned unit = 0, family = 0;
+    void (*output)() = nullptr;
+};
+void ethernetOutput() {}
+const IOEthernetAddress radioMAC{{2, 1, 2, 3, 4, 5}};
+struct IOEthernetInterface {
+    unsigned unit = 0;
+    bool baseReady = true;
+    bool initIfnetParams(ifnet_init_params *params) {
+        if (!baseReady) return false;
+        params->uniqueid = radioMAC.bytes;  // Base uses kIOMACAddress as its DLIL key.
+        params->uniqueid_len = sizeof(radioMAC.bytes);
+        params->name = "llw";
+        params->unit = unit;
+        params->family = 1;
+        params->output = ethernetOutput;
+        return true;
+    }
+};
+struct Companion : IOEthernetInterface {
+''' + body('bool initIfnetParams(') + r'''
+};
 struct Ifnet { int refs = 0; };
 using ifnet_t = Ifnet *;
 struct Packet { int consumed = 0; };
@@ -51,16 +79,35 @@ struct AirportRTW88 {
 };
 #define OSDynamicCast(type,value) (value)
 struct Controller {
+    IOEthernetAddress _address = radioMAC;
     bool _pullEnabled=false;
     AirportRTW88 *provider=nullptr;
     IONetworkInterface *_interface=nullptr;
     AirportRTW88 *getProvider() { return provider; }
 ''' + '\n'.join(body(s) for s in (
-    'bool owns(ifnet_t', 'IOReturn enable(IONetworkInterface', 'IOReturn disable(IONetworkInterface',
+    'IOReturn getHardwareAddress(IOEthernetAddress', 'bool owns(ifnet_t', 'IOReturn enable(IONetworkInterface', 'IOReturn disable(IONetworkInterface',
     'IOReturn outputStart(IONetworkInterface')) + r'''
 };
 int main() {
     Controller c; IONetworkInterface iface, other; AirportRTW88 radio;
+    Companion llw;
+    ifnet_init_params base{}, params{};
+    assert(llw.IOEthernetInterface::initIfnetParams(&base));
+    assert(base.uniqueid_len == 6 && !memcmp(base.uniqueid, radioMAC.bytes, 6));
+    assert(llw.initIfnetParams(&params));
+    // XNU ifnet_allocate_extended substitutes "<name><unit>" when the key is null.
+    if (params.uniqueid || params.uniqueid_len) {
+        fputs("FAIL LLW reused the Ethernet MAC as its DLIL identity\n", stderr);
+        return 1;
+    }
+    assert(!strcmp(params.name, "llw") && params.unit == 0 && params.family == base.family);
+    assert(params.output == ethernetOutput);
+    IOEthernetAddress actual{};
+    assert(!c.getHardwareAddress(&actual) && !memcmp(actual.bytes, radioMAC.bytes, 6));
+    llw.unit = 1;
+    assert(!llw.initIfnetParams(&params));
+    llw.baseReady = false;
+    assert(!llw.initIfnetParams(nullptr));
     c._interface = &iface; c.provider = &radio; radio.owned = &iface.ifnet;
     Packet held, a, b, d, e;
     iface.pending=&held;
@@ -83,7 +130,7 @@ int main() {
     assert(c.outputStart(&iface, 0) == kIOReturnOffline && iface.pending == &e);
     iface.stopStatus=0;
     assert(!c.disable(&iface) && e.consumed && iface.flushed == 1);
-    puts("PASS LLW pull start, dequeue, packet/ifnet ownership, stop, timeout and queue flush");
+    puts("PASS LLW BSD identity, shared radio MAC, pull start, dequeue, packet/ifnet ownership, stop, timeout and queue flush");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='rtw88-llw-pull-') as tmp:

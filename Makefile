@@ -722,7 +722,7 @@ release: bundle
 	@echo "  ZIP  $(BUILD_DIR)/release/$(TOOLS).zip ($$(du -h $(BUILD_DIR)/release/$(TOOLS).zip | cut -f1))"
 
 # RTL8822CE station Wi-Fi and AirDrop use one matched pair on Tahoe.
-RTW88_RELEASE := 2.0.2d28
+RTW88_RELEASE := 2.0.2d29
 RTW88_OUT := $(abspath $(BUILD_DIR)/rtl8822ce-$(RTW88_RELEASE))
 RTW88_ZIP := $(RTW88_OUT)/AirPort_RTW88-$(RTW88_RELEASE).zip
 RTW88_SOURCE := $(RTW88_OUT)/source
@@ -736,7 +736,11 @@ RTW88_PATCHES += src/rtl8822ce/tahoe-d27-version.patch \
     src/rtl8822ce/tahoe-d27-continuity.patch \
     src/rtl8822ce/tahoe-d27-routing-tests.patch \
     src/rtl8822ce/tahoe-d28-version.patch \
-    src/rtl8822ce/tahoe-d28-llw-worker.patch
+    src/rtl8822ce/tahoe-d28-llw-worker.patch \
+    src/rtl8822ce/tahoe-d29-version.patch \
+    src/rtl8822ce/tahoe-d29-llw-identity.patch \
+    src/rtl8822ce/tahoe-d29-station-power.patch \
+    src/rtl8822ce/tahoe-d29-power-tests.patch
 
 .PHONY: rtl8822ce rtl8822ce-source
 rtl8822ce-source: $(RTW88_SOURCE)/.prepared

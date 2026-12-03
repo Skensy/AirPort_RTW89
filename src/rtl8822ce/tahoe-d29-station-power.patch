@@ -1,0 +1,334 @@
+--- a/Feixiao/src/kext/AirportRTW88.cpp
++++ b/Feixiao/src/kext/AirportRTW88.cpp
+@@ -568,24 +568,37 @@
+     }
+ }
+ 
++// Use the Wi-Fi workloop shared by IO80211 operations and the interrupt source.
++template <class Action>
++static IOReturn stationGated(IOWorkLoop *loop, OSObject *owner, Action action)
++{
++    if (!loop) return kIOReturnNotReady;
++    if (loop->inGate()) return action();
++    return loop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
++        return (*static_cast<Action *>(arg))();
++    }, owner, &action);
++}
++
+ IOReturn AirportRTW88::registerWithPolicyMaker(IOService *policyMaker)
+ {
+     if (!policyMaker)
+         return kIOReturnBadArgument;
+ 
+-    _pmPowerState = kRTW88PowerStateOn;
++    const IOReturn registered = policyMaker->registerPowerDriver(this, gRTW88PowerStates,
++                                                                 kRTW88PowerStateCount);
++    if (registered != kIOReturnSuccess) return registered;
++    // Keep the PCI domain available for en0 even when a temporary LLW power
++    // child detaches. The parent still lowers its domain during system sleep.
++    const IOReturn vote = policyMaker->changePowerStateTo(kRTW88PowerStateOn);
++    if (vote != kIOReturnSuccess) return vote;
+     setProperty("PM_REGISTERED", kOSBooleanTrue);
+     setProperty("PM_STATE", "on");
+     setProperty("PM_HIBERNATION_SAFE_REINIT", kOSBooleanTrue);
+-    return policyMaker->registerPowerDriver(this, gRTW88PowerStates,
+-                                            kRTW88PowerStateCount);
++    return kIOReturnSuccess;
+ }
+ 
+ IOReturn AirportRTW88::quiesceForSystemSleep()
+ {
+-    if (__atomic_exchange_n(&_pmTransition, true, __ATOMIC_ACQ_REL))
+-        return kIOReturnBusy;
+-
+     ++_pmSleepCount;
+     setProperty("PM_STATE", "sleeping");
+     setProperty("PM_SLEEP_COUNT", (uint64_t)_pmSleepCount, 32);
+@@ -616,20 +629,18 @@
+     setProperty("PM_LAST_SLEEP_RESULT", (uint64_t)(uint32_t)_pmLastSleepResult, 32);
+     setProperty("PM_RADIO_WAS_POWERED", _pmRadioWasPowered ? kOSBooleanTrue : kOSBooleanFalse);
+     setProperty("PM_STATE", "off");
+-    __atomic_store_n(&_pmTransition, false, __ATOMIC_RELEASE);
+     return _pmLastSleepResult;
+ }
+ 
+ IOReturn AirportRTW88::restoreAfterSystemWake()
+ {
+-    if (__atomic_exchange_n(&_pmTransition, true, __ATOMIC_ACQ_REL))
+-        return kIOReturnBusy;
+-
+     ++_pmWakeCount;
+     setProperty("PM_STATE", "waking");
+     setProperty("PM_WAKE_COUNT", (uint64_t)_pmWakeCount, 32);
+ 
+     IOReturn ret = kIOReturnSuccess;
++    const bool powerRadio = _pmPendingRadio == RadioRequest::On ||
++        (_pmPendingRadio == RadioRequest::Unchanged && _pmRadioWasPowered);
+     if (!_pciDev || !_ieee80211 || !_mmioMap || !_mmioBase) {
+         ret = kIOReturnNotReady;
+         goto out;
+@@ -639,11 +650,15 @@
+      * command bits unconditionally and keep _dmaStopped asserted while the
+      * firmware/rings are reconstructed.  This prevents a restored OS event
+      * source from dispatching an interrupt into a half-initialized rtw88. */
++    if (_pciDev->configRead16(kIOPCIConfigCommand) == 0xffffU) {
++        ret = kIOReturnNotReady;
++        goto out;
++    }
+     _pciDev->setMemoryEnable(true);
+     _pciDev->setBusMasterEnable(true);
+     {
+         const UInt16 cmd = _pciDev->configRead16(kIOPCIConfigCommand);
+-        if ((cmd & 0x0006U) != 0x0006U) {
++        if (cmd == 0xffffU || (cmd & 0x0006U) != 0x0006U) {
+             IOLog("AirportRTW88: wake failed to restore PCI command bits (0x%04x)\n", cmd);
+             ret = kIOReturnNotReady;
+             goto out;
+@@ -657,7 +672,7 @@
+         _compatPciDev->resource_len[2] = (resource_size_t)_mmioMap->getLength();
+     }
+ 
+-    if (_pmRadioWasPowered) {
++    if (powerRadio) {
+         ret = _ieee80211->cmdPowerOn();
+         if (ret != kIOReturnSuccess)
+             goto out;
+@@ -672,35 +687,49 @@
+     /* Preserve the user-visible radio state across sleep.  If Wi-Fi was off
+      * before suspend, do not restart AWDL discovery merely because the PCI
+      * function returned to D0.  A later IO80211 enable() owns that restart. */
+-    if (_awdlManager && _pmRadioWasPowered) {
+-        if (_pmAWDLSyncWasEnabled)
++    if (_awdlManager && powerRadio) {
++        if (_pmAWDLSyncWasEnabled || _pmPendingRadio == RadioRequest::On)
+             _awdlManager->resumeAfterPowerTransition();
+         _awdlManager->scheduleDiscovery();
+     }
+ 
+-    /* The infrastructure association is intentionally not resurrected from
+-     * hibernated RAM.  Firmware keys, RX PN state and AP sequence state are no
+-     * longer trustworthy after a cold PCI resume.  Report a valid-but-down
+-     * link so CoreWiFi performs a clean reassociation. */
+-    (void)setLinkStatus(kIONetworkLinkValid | kIONetworkLinkNoNetworkChange);
+-    if (_netif) {
+-        _netif->postMessage(APPLE80211_M_POWER_CHANGED);
+-        IOOutputQueue *q = getOutputQueue();
+-        if (q) q->service(IOBasicOutputQueue::kServiceAsync);
+-    }
++    _pmPendingRadio = RadioRequest::Unchanged;
+ 
+ out:
+     if (ret != kIOReturnSuccess) {
+         /* Never leave bus mastering enabled after a failed firmware restore. */
+         __atomic_store_n(&_dmaStopped, true, __ATOMIC_RELEASE);
+         if (_intrSrc) _intrSrc->disable();
+-        if (_pciDev) _pciDev->setBusMasterEnable(false);
++        if (_pciDev) {
++            _pciDev->setBusMasterEnable(false);
++            _pciDev->setMemoryEnable(false);
++        }
+     }
+     _pmLastWakeResult = ret;
+     setProperty("PM_LAST_WAKE_RESULT", (uint64_t)(uint32_t)ret, 32);
+     setProperty("PM_STATE", ret == kIOReturnSuccess ? "on" : "wake-failed");
++    return ret;
++}
++
++// Called under the radio gate either by IOPM or on a later POWER ON after
++// IOPM acknowledged a failed hardware restore and still owns the ON domain.
++IOReturn AirportRTW88::finishStationWake()
++{
++    __atomic_store_n(&_pmTransition, true, __ATOMIC_RELEASE);
++    const IOReturn restored = restoreAfterSystemWake();
++    _pmWakeRetry = restored != kIOReturnSuccess;
++    if (!_pmWakeRetry) __atomic_store_n(&_pmPowerState, kRTW88PowerStateOn, __ATOMIC_RELEASE);
+     __atomic_store_n(&_pmTransition, false, __ATOMIC_RELEASE);
+-    return ret;
++    if (_pmWakeRetry) return restored;
++    // The AP association and keys belonged to the old firmware. Notify
++    // CoreWiFi only after a reentrant POWER/scan request can use the radio.
++    (void)setLinkStatus(kIONetworkLinkValid | kIONetworkLinkNoNetworkChange);
++    if (_netif) {
++        _netif->postMessage(APPLE80211_M_POWER_CHANGED);
++        IOOutputQueue *queue = getOutputQueue();
++        if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);
++    }
++    return kIOReturnSuccess;
+ }
+ 
+ IOReturn AirportRTW88::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+@@ -708,22 +737,30 @@
+     (void)whatDevice;
+     if (powerStateOrdinal >= kRTW88PowerStateCount)
+         return IOPMNoSuchState;
+-    if (powerStateOrdinal == _pmPowerState)
+-        return IOPMAckImplied;
+-
+-    IOReturn ret = kIOReturnSuccess;
+-    if (powerStateOrdinal == kRTW88PowerStateOff)
++    if (!_workLoop || __atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE)) return IOPMAckImplied;
++    bool changed = false;
++    IOReturn ret = stationGated(_workLoop, this, [&]() -> IOReturn {
++        if (powerStateOrdinal == kRTW88PowerStateOff) _pmWakeRetry = false;
++        if (powerStateOrdinal == __atomic_load_n(&_pmPowerState, __ATOMIC_ACQUIRE))
++            return kIOReturnSuccess;
++        changed = true;
++        if (powerStateOrdinal == kRTW88PowerStateOff) {
++            __atomic_store_n(&_pmTransition, true, __ATOMIC_RELEASE);
++            __atomic_store_n(&_pmPowerState, kRTW88PowerStateOff, __ATOMIC_RELEASE);
++            return kIOReturnSuccess;
++        }
++        // Firmware and the remembered request are restored under the same gate
++        // as a new POWER or enable operation. A failed readback leaves access closed.
++        return finishStationWake();
++    });
++    if (changed && powerStateOrdinal == kRTW88PowerStateOff) {
++        // Draining scan workers can re-enter the Wi-Fi gate. Close admission
++        // before the drain and leave the gate available to those workers.
+         ret = quiesceForSystemSleep();
+-    else
+-        ret = restoreAfterSystemWake();
+-
+-    /* Power management must always receive a synchronous acknowledgement; a
+-     * driver-level failure is exposed through IORegistry instead of hanging the
+-     * machine's sleep/wake transition. */
+-    _pmPowerState = powerStateOrdinal;
++        __atomic_store_n(&_pmTransition, false, __ATOMIC_RELEASE);
++    }
+     if (ret != kIOReturnSuccess)
+-        IOLog("AirportRTW88: PM transition to state %lu failed 0x%x\n",
+-              powerStateOrdinal, ret);
++        IOLog("AirportRTW88: PM transition to state %lu failed 0x%x\n", powerStateOrdinal, ret);
+     return IOPMAckImplied;
+ }
+ 
+@@ -750,24 +787,52 @@
+ const OSString *AirportRTW88::newVendorString() const { return OSString::withCString("Apple"); }
+ const OSString *AirportRTW88::newModelString() const  { return OSString::withCString("802.11ac"); }
+ 
+-IOReturn AirportRTW88::enable(IONetworkInterface *iface)
+-{
+-    if (!_ieee80211 || __atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE) ||
+-        __atomic_load_n(&_pmTransition, __ATOMIC_ACQUIRE) ||
+-        _pmPowerState == kRTW88PowerStateOff)
++IOReturn AirportRTW88::requestStationPower(bool on)
++{
++    if (!_ieee80211 || __atomic_load_n(&_shutdown, __ATOMIC_ACQUIRE))
+         return kIOReturnNotReady;
++    if (__atomic_load_n(&_pmTransition, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&_pmPowerState, __ATOMIC_ACQUIRE) == kRTW88PowerStateOff) {
++        _pmPendingRadio = on ? RadioRequest::On : RadioRequest::Off;
++        if (on) {
++            // On an earlier failed restore IOPM may already report ON: another
++            // identical vote alone cannot produce a second transition. Retry
++            // only while the domain is granted and config space is readable.
++            if (!__atomic_load_n(&_pmTransition, __ATOMIC_ACQUIRE) &&
++                _pmWakeRetry && getPowerState() == kRTW88PowerStateOn &&
++                _pciDev && _pciDev->configRead16(kIOPCIConfigCommand) != 0xffffU)
++                return finishStationWake();
++            // Queue the power request without waiting for the IOPM callback.
++            // CoreWiFi can retry when restoreAfterSystemWake publishes power.
++            const IOReturn vote = changePowerStateTo(kRTW88PowerStateOn);
++            if (vote != kIOReturnSuccess) return vote;
++        }
++        return on ? kIOReturnNotReady : kIOReturnSuccess;
++    }
++    if (!on && !_ieee80211->isPowered()) return kIOReturnSuccess;
++    if (!_pciDev) return kIOReturnNotReady;
++    // Config space is safe to query. An absent endpoint reads all ones.
++    UInt16 cmd = _pciDev->configRead16(kIOPCIConfigCommand);
++    if (cmd == 0xffffU || !(cmd & 0x0002U)) return kIOReturnNotReady;
++    if (!on) return _ieee80211->cmdPowerOff();
+     if (__atomic_load_n(&_dmaStopped, __ATOMIC_ACQUIRE)) {
+-        if (!_pciDev) return kIOReturnNotReady;
+         _pciDev->setBusMasterEnable(true);
+-        if (!(_pciDev->configRead16(kIOPCIConfigCommand) & 0x0004))
+-            return kIOReturnNotReady;
++        cmd = _pciDev->configRead16(kIOPCIConfigCommand);
++        if (cmd == 0xffffU || (cmd & 0x0006U) != 0x0006U) return kIOReturnNotReady;
+         __atomic_store_n(&_dmaStopped, false, __ATOMIC_RELEASE);
+         if (_intrSrc) _intrSrc->enable();
+-    }
++    } else if (!(cmd & 0x0004U)) {
++        return kIOReturnNotReady;
++    }
++    return _ieee80211->cmdPowerOn();
++}
++
++IOReturn AirportRTW88::enable(IONetworkInterface *iface)
++{
++    if (!_workLoop || !_workLoop->inGate())
++        return stationGated(_workLoop, this, [&]() { return enable(iface); });
+     _scanCacheBootstrapAttempted = false;
+-    /* Ventura can enable its queues without issuing POWER ON. Ensure the
+-     * hardware is running before handing interface state to IO80211. */
+-    IOReturn ret = _ieee80211->powerOn();
++    IOReturn ret = requestStationPower(true);
+     if (ret != kIOReturnSuccess) return ret;
+     ret = super::enable(iface);
+     if (ret != kIOReturnSuccess) {
+@@ -790,6 +855,14 @@
+ 
+ IOReturn AirportRTW88::disable(IONetworkInterface *iface)
+ {
++    if (!_workLoop || !_workLoop->inGate())
++        return stationGated(_workLoop, this, [&]() { return disable(iface); });
++    if (__atomic_load_n(&_pmTransition, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&_pmPowerState, __ATOMIC_ACQUIRE) == kRTW88PowerStateOff) {
++        // Network-family disable during sleep is not a user's POWER OFF.
++        // suspend has already taken ownership of the radio shutdown.
++        return super::disable(iface);
++    }
+     /* Keep the IO80211 service published, but actually quiesce the Realtek
+      * radio.  v51 left firmware/DMA association state alive across an IO80211
+      * Wi-Fi power cycle; the next enable then reused stale state.  A complete
+@@ -801,7 +874,7 @@
+     IOReturn ret = super::disable(iface);
+     _txStalled = false;
+     IOReturn powerRet = kIOReturnSuccess;
+-    if (_ieee80211) powerRet = _ieee80211->cmdPowerOff();
++    if (_ieee80211) powerRet = requestStationPower(false);
+     (void)setLinkStatus(kIONetworkLinkValid | kIONetworkLinkNoNetworkChange);
+     IOLog("AirportRTW88: IO80211 disable result=0x%x radio-off=0x%x\n", ret, powerRet);
+     if (ret == kIOReturnSuccess && powerRet != kIOReturnSuccess)
+@@ -925,7 +998,7 @@
+ {
+     (void)param;
+     if (__atomic_load_n(&_pmTransition, __ATOMIC_ACQUIRE) ||
+-        _pmPowerState == kRTW88PowerStateOff) {
++        __atomic_load_n(&_pmPowerState, __ATOMIC_ACQUIRE) == kRTW88PowerStateOff) {
+         _txStalled = true;
+         return kIOReturnOutputStall;
+     }
+@@ -2938,11 +3011,12 @@
+         // contradictory radio states received from the family.
+         for (UInt32 i = 1; i < d->num_radios; ++i)
+             if (d->power_state[i] != requested) return kIOReturnUnsupported;
+-        IOReturn ret = requested == APPLE80211_POWER_ON ?
+-            _ieee80211->cmdPowerOn() : _ieee80211->cmdPowerOff();
+-        if (ret == kIOReturnSuccess && _netif)
+-            _netif->postMessage(APPLE80211_M_POWER_CHANGED);
+-        return ret;
++        return stationGated(_workLoop, this, [&]() -> IOReturn {
++            const IOReturn ret = requestStationPower(requested == APPLE80211_POWER_ON);
++            if (ret == kIOReturnSuccess && _netif)
++                _netif->postMessage(APPLE80211_M_POWER_CHANGED);
++            return ret;
++        });
+     }
+     RTW88StateResult st = {};
+     IOReturn ret = _ieee80211->cmdGetState(&st);
+--- a/Feixiao/src/kext/AirportRTW88.hpp
++++ b/Feixiao/src/kext/AirportRTW88.hpp
+@@ -315,6 +315,11 @@
+      * cold, so never infer hardware state from restored C++ objects. */
+     volatile bool _pmTransition = false;
+     unsigned long _pmPowerState = 1;
++    enum class RadioRequest { Unchanged, On, Off };
++    RadioRequest _pmPendingRadio = RadioRequest::Unchanged; // radio workloop gate
++    IOReturn requestStationPower(bool on);
++    IOReturn finishStationWake();
++    bool _pmWakeRetry = false; // cleared on every domain-off request
+     bool _pmRadioWasPowered = false;
+     bool _pmAWDLSyncWasEnabled = true;
+     uint32_t _pmSleepCount = 0;
