@@ -9,14 +9,13 @@ linux = root / 'rtw88-stable/drivers/net/wireless/realtek/rtw88'
 feixiao = root / 'Feixiao'
 tests = Path(__file__).resolve().parent
 functions = {
-    'tx.c': ['static int rtw_tx_submit(', 'int rtw_tx(', 'int rtw88_awdl_queue_skb(',
+    'tx.c': ['static int rtw_tx_submit(', 'void rtw_tx(', 'int rtw88_awdl_queue_skb(',
              'void rtw88_awdl_kick_tx(', 'void rtw_tx_report_expire(', 'static void rtw_tx_report_enable(',
              'void rtw_tx_report_purge_timer(', 'void rtw_tx_report_enqueue(',
              'void rtw_tx_report_handle(', 'u32 rtw88_tx_report_pending('],
     'pci.c': ['static void rtw_pci_free_rx_ring(', 'static void rtw_pci_arm_rx_slot(',
               'static int rtw_pci_init_rx_ring(', 'static bool rtw_pci_rx_span_valid(',
-              'static u32 rtw_pci_rx_napi(', 'static int rtw_pci_write_data_rsvd_page(',
-              'static int rtw_pci_write_data_h2c('],
+              'static u32 rtw_pci_rx_napi('],
     'sec.c': ['int rtw_sec_get_free_cam('],
     'mac80211.c': ['static int rtw_ops_set_key('],
     'fw.c': ['static void rtw_fw_scan_result(', 'void rtw_fw_c2h_cmd_rx_irqsafe('],
